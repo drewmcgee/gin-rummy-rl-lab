@@ -1,0 +1,108 @@
+syntax = "proto3";
+
+package ginrl;
+
+option java_multiple_files = true;
+option java_package = "com.drew.gin.grpc";
+option java_outer_classname = "GinRlProto";
+
+service GinEnv {
+  // Create a new environment instance (session).
+  rpc Reset(ResetRequest) returns (ResetResponse);
+
+  // Step one env by one action.
+  rpc Step(StepRequest) returns (StepResponse);
+
+  // Step many envs at once (batching).
+  rpc BatchStep(BatchStepRequest) returns (BatchStepResponse);
+
+  // Optional: fetch current state snapshot without stepping.
+  rpc GetState(GetStateRequest) returns (GetStateResponse);
+}
+
+message ResetRequest {
+  // If 0, server chooses.
+  int64 seed = 1;
+  // Optional: rules selection later.
+  string ruleset = 2; // "standard" for now
+  bool include_private = 3; // for self-play training you might want true; for evaluation false
+}
+
+message ResetResponse {
+  string session_id = 1;
+  Observation obs = 2;
+  repeated Action legal_actions = 3;
+}
+
+message StepRequest {
+  string session_id = 1;
+  Action action = 2;
+  bool include_private = 3;
+}
+
+message StepResponse {
+  Observation obs = 1;
+  float reward = 2;        // reward for player_to_act BEFORE step, or define consistently; see note below
+  bool done = 3;
+  string info = 4;         // debug string (optional)
+  repeated Action legal_actions = 5;
+}
+
+message BatchStepRequest {
+  repeated StepRequest steps = 1;
+}
+
+message BatchStepResponse {
+  repeated StepResponse results = 1;
+}
+
+message GetStateRequest {
+  string session_id = 1;
+  bool include_private = 2;
+}
+
+message GetStateResponse {
+  Observation obs = 1;
+  repeated Action legal_actions = 2;
+}
+
+message Observation {
+  // Minimal discrete representation:
+  // Card ids are 0..51. Unknown/hidden can be omitted or set to -1.
+
+  // Whose turn and phase
+  int32 to_act = 1;   // 0 = P0, 1 = P1
+  int32 phase = 2;    // 0 = NEED_DRAW, 1 = NEED_DISCARD, 2 = HAND_OVER
+
+  // Public piles
+  int32 stock_count = 3;
+  int32 discard_top = 4;     // -1 if empty
+  int32 discard_count = 5;
+
+  // Hands:
+  // If include_private=true, include actual ids for both.
+  // If false, you may include only current player's hand and hide opponent (empty or -1s).
+  repeated int32 hand_p0 = 6;
+  repeated int32 hand_p1 = 7;
+
+  // Terminal info
+  bool done = 8;
+  string terminal_reason = 9;
+
+  // Optional: deadwood values (useful for shaping/debug)
+  int32 deadwood_p0 = 10;
+  int32 deadwood_p1 = 11;
+}
+
+message Action {
+  ActionType type = 1;
+  int32 card_id = 2; // only for discard/knock/gin, otherwise -1
+}
+
+enum ActionType {
+  DRAW_STOCK = 0;
+  DRAW_DISCARD = 1;
+  DISCARD = 2;
+  KNOCK = 3;
+  GIN = 4;
+}
