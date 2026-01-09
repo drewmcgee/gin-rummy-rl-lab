@@ -11,6 +11,12 @@ public final class GinHandEvaluator {
 
     private GinHandEvaluator() {}
 
+    public static MinDeadwoodResponse minDeadWoodFromIntIds(List<Integer> cards) {
+        List<String> stringIds = cards.stream().map(Card::toString).toList();
+        MinDeadwoodRequest req = new MinDeadwoodRequest(stringIds);
+        return minDeadwood(req);
+    }
+
     public static MinDeadwoodResponse minDeadwood(MinDeadwoodRequest req) {
         List<String> in = req.cards();
         if (in == null || in.size() < 10 || in.size() > 11) {
@@ -77,7 +83,7 @@ public final class GinHandEvaluator {
         }
         Collections.reverse(chosen);
 
-        return new MinDeadwoodResponse(minDeadwood, total, pointsMelded, chosen);
+        return new MinDeadwoodResponse(minDeadwood, pointsMelded, chosen);
     }
 
     private static List<Meld> enumerateMelds(int[] ranks, int[] suits) {

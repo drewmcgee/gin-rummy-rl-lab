@@ -1,16 +1,23 @@
 package com.drew.gin.grpc;
 
+import com.drew.gin.core.dto.MinDeadwoodRequest;
+import com.drew.gin.core.dto.MinDeadwoodResponse;
 import com.drew.gin.core.game.GameState;
 import com.drew.gin.core.game.GinEngine;
 import com.drew.gin.core.game.GinRules;
 import com.drew.gin.core.game.Phase;
 import com.drew.gin.core.game.Player;
+import com.drew.gin.core.GinHandEvaluator;
 
+import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
+import net.devh.boot.grpc.server.service.GrpcService;
+
+@GrpcService
 public class GinEnvService extends GinEnvGrpc.GinEnvImplBase {
 
     private static final class Session {
@@ -76,9 +83,10 @@ public class GinEnvService extends GinEnvGrpc.GinEnvImplBase {
         var legal = engine.legalActions(state);
         List<Action> out = new ArrayList<>(legal.size());
         for (var a : legal) {
+            int cardId = (a.cardId() == null) ? -1 : a.cardId(); // <-- fix
             out.add(Action.newBuilder()
                     .setType(ActionType.valueOf(a.type().name()))
-                    .setCardId(a.cardId())
+                    .setCardId(cardId)
                     .build());
         }
         return out;
@@ -86,17 +94,39 @@ public class GinEnvService extends GinEnvGrpc.GinEnvImplBase {
 
     private static com.drew.gin.core.game.Action fromProto(Action a) {
         var t = com.drew.gin.core.game.ActionType.valueOf(a.getType().name());
+        int cid = getCid(a, t);
+
         return switch (t) {
             case DRAW_STOCK -> com.drew.gin.core.game.Action.drawStock();
             case DRAW_DISCARD -> com.drew.gin.core.game.Action.drawDiscard();
-            case DISCARD -> com.drew.gin.core.game.Action.discard(a.getCardId());
-            case KNOCK -> com.drew.gin.core.game.Action.knock(a.getCardId());
-            case GIN -> com.drew.gin.core.game.Action.gin(a.getCardId());
+            case DISCARD -> com.drew.gin.core.game.Action.discard(cid);
+            case KNOCK -> com.drew.gin.core.game.Action.knock(cid);
+            case GIN -> com.drew.gin.core.game.Action.gin(cid);
         };
     }
 
+    private static int getCid(Action a, com.drew.gin.core.game.ActionType t) {
+        int cid = a.getCardId();
+
+        boolean needsCard = (t == com.drew.gin.core.game.ActionType.DISCARD
+                || t == com.drew.gin.core.game.ActionType.KNOCK
+                || t == com.drew.gin.core.game.ActionType.GIN);
+
+        if (needsCard && cid < 0) {
+            throw Status.INVALID_ARGUMENT
+                    .withDescription(t + " requires card_id >= 0")
+                    .asRuntimeException();
+        }
+
+        return cid;
+    }
+
+
     private static Observation toObs(GameState s, boolean includePrivate) {
         Observation.Builder b = Observation.newBuilder();
+
+        int p0_deadwood = GinHandEvaluator.minDeadWoodFromIntIds(s.hand0).minDeadwood();
+        int p1_deadwood = GinHandEvaluator.minDeadWoodFromIntIds(s.hand1).minDeadwood();
 
         b.setToAct(s.toAct == Player.P0 ? 0 : 1);
         b.setPhase(s.phase == Phase.NEED_DRAW ? 0 : (s.phase == Phase.NEED_DISCARD ? 1 : 2));
@@ -105,6 +135,11 @@ public class GinEnvService extends GinEnvGrpc.GinEnvImplBase {
         b.setDiscardTop(s.discard.isEmpty() ? -1 : s.discard.get(s.discard.size() - 1));
         b.setDone(s.done);
         b.setTerminalReason(s.terminalReason == null ? "" : s.terminalReason);
+        b.setDeadwoodP0(p0_deadwood);
+        b.setDeadwoodP1(p1_deadwood);
+
+
+
 
         if (includePrivate) {
             for (int id : s.hand0) b.addHandP0(id);

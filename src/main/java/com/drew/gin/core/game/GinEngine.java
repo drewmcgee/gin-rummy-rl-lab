@@ -101,8 +101,7 @@ public final class GinEngine {
 
     private void doDrawStock(GameState s) {
         if (s.stock.isEmpty()) {
-            endByStockExhaustion(s);
-            return;
+            throw new IllegalStateException("Attempting to draw from empty stock pile.");
         }
         int card = s.stock.remove(s.stock.size() - 1);
         s.hand(s.toAct).add(card);
@@ -110,7 +109,8 @@ public final class GinEngine {
     }
 
     private void doDrawDiscard(GameState s) {
-        if (s.discard.isEmpty()) throw new IllegalStateException("Discard empty");
+        if (s.discard.isEmpty()) throw new IllegalStateException("Attempting to draw from empty discard pile.");
+        if (s.stock.isEmpty()) throw new IllegalStateException("Stock Empty. Attempting to draw from discard but stock is already empty game should be over already.");
         int card = s.discard.remove(s.discard.size() - 1);
         s.hand(s.toAct).add(card);
         s.phase = Phase.NEED_DISCARD;
@@ -124,6 +124,11 @@ public final class GinEngine {
         if (!removed) throw new IllegalArgumentException("Card not in hand: " + cardId);
 
         s.discard.add(cardId);
+
+        if (s.stock.isEmpty()) {
+            endByStockExhaustion(s);
+            return;
+        }
 
         // end turn
         s.toAct = s.toAct.other();
