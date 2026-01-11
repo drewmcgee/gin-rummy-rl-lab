@@ -31,3 +31,7 @@ build/
 
 ### VS Code ###
 .vscode/
+
+
+### gin_bot
+gin_bot/checkpoints/
