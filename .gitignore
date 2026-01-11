@@ -35,3 +35,4 @@ build/
 
 ### gin_bot
 gin_bot/checkpoints/
+gin_bot/checkpoints_manual/

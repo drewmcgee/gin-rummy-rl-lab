@@ -27,8 +27,10 @@ IMPORTANT (reward semantics):
 You must set that correctly once you verify a single terminal step.
 
 Usage (example):
-  python gin_bot.minimal_ppo_gin_bot.py --grpc_target localhost:9090 --episodes 2000
+  python -m gin_bot.minimal_ppo_gin_bot --grpc_target localhost:9090 --episodes 2000
 
+Eval (example):
+  python -m gin_bot.minimal_ppo_gin_bot --grpc_target localhost:9090 --eval --eval_games 500 --eval_opponent heur
 """
 
 from __future__ import annotations
@@ -40,6 +42,8 @@ import random
 from dataclasses import dataclass
 from typing import List, Tuple, Optional, Dict
 
+from collections import deque
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -49,20 +53,9 @@ import torch.optim as optim
 # -----------------------------
 # Import your protobuf modules
 # -----------------------------
-# Adjust these imports to your actual module names.
-# They must provide the classes shown in your .pyi:
-#   - ResetRequest, ResetResponse, StepRequest, StepResponse
-#   - Observation, Action
-#   - ActionType enum values: DRAW_STOCK, DRAW_DISCARD, DISCARD, KNOCK, GIN
-#
-# Example:
-#   import gin_pb2 as pb
-#   import gin_pb2_grpc as pb_grpc
-#
-# If these imports fail, fix the names to match your build output.
 try:
     import ginrl_pb2 as pb  # type: ignore
-    import ginrl_pb2_grpc as pb_grpc # type: ignore
+    import ginrl_pb2_grpc as pb_grpc  # type: ignore
 except Exception as e:
     raise ImportError(
         "Failed to import protobuf modules. Edit the imports at the top of this file.\n"
@@ -76,31 +69,21 @@ except Exception as e:
 # -----------------------------
 # Fixed action space definition
 # -----------------------------
-# We choose a simple, explicit mapping.
-#
-# There are 5 action types in your .pyi:
-#   DRAW_STOCK, DRAW_DISCARD, DISCARD, KNOCK, GIN
-#
-# Legal actions provided by the server are Action(type, card_id).
-# For DISCARD/KNOCK, card_id is the card being discarded (0..51).
-# For GIN, your .pyi says card_id is used for discard/knock/gin, otherwise -1.
-#
 # Mapping:
 #   0: DRAW_STOCK
 #   1: DRAW_DISCARD
 #   2..53:  DISCARD(card_id=0..51)
 #   54..105: KNOCK(card_id=0..51)
-#   106: GIN
+#   106..157: GIN(card_id=0..51)
 #
-# Total actions = 107
+# Total actions = 158
 N_CARDS = 52
 ACTION_DRAW_STOCK = 0
 ACTION_DRAW_DISCARD = 1
 ACTION_DISCARD_BASE = 2
 ACTION_KNOCK_BASE = ACTION_DISCARD_BASE + N_CARDS  # 54
-ACTION_GIN_BASE = ACTION_KNOCK_BASE + N_CARDS           # 106
-N_ACTIONS = ACTION_GIN_BASE + N_CARDS # 158
-
+ACTION_GIN_BASE = ACTION_KNOCK_BASE + N_CARDS      # 106
+N_ACTIONS = ACTION_GIN_BASE + N_CARDS              # 158
 
 
 def action_to_index(a: pb.Action) -> int:
@@ -145,44 +128,37 @@ def index_to_action(idx: int) -> pb.Action:
 
 
 def legal_mask_from_actions(legal: List[pb.Action]) -> np.ndarray:
-    """Create a boolean mask over N_ACTIONS where True indicates legal."""
+    """Boolean mask over N_ACTIONS where True indicates legal. If GIN is legal, only allow GIN."""
+    gin_idx: Optional[int] = None
+
     mask = np.zeros(N_ACTIONS, dtype=np.bool_)
     for a in legal:
-        mask[action_to_index(a)] = True
+        idx = action_to_index(a)
+        mask[idx] = True
+        if int(a.type) == int(pb.GIN):  # or: a.type == pb.ActionType.GIN
+            gin_idx = idx
+            break
+
+    if gin_idx is not None:
+        mask[:] = False
+        mask[gin_idx] = True
+
     return mask
+
 
 
 # -----------------------------
 # Observation encoding
 # -----------------------------
-# Your Observation provides:
-#   to_act, phase, stock_count, discard_top, discard_count
-#   hand_p0, hand_p1 (visibility depends on include_private)
-#
-# We train P0 only and encode only from P0's turn (obs.to_act == 0).
-# We assume include_private=False so opponent hand is hidden.
-#
-# Encoding:
-#   - hand presence: 52-dim binary
-#   - discard_top: 52-dim one-hot (all zeros if -1)
-#   - scalars: phase, stock_count, discard_count
-#
-# Total obs_dim = 52 + 52 + 3 = 107
-
 OBS_HAND_DIM = 52
 OBS_DISCARD_DIM = 52
 OBS_SCALAR_DIM = 3
-OBS_DIM = OBS_HAND_DIM + OBS_DISCARD_DIM + OBS_SCALAR_DIM
+OBS_DEADWOOD_DIM = 1
+OBS_DIM = OBS_HAND_DIM + OBS_DISCARD_DIM + OBS_SCALAR_DIM + OBS_DEADWOOD_DIM
 
 
 def encode_obs_p0(obs: pb.Observation) -> np.ndarray:
-    """
-    Encode an observation for P0.
-
-    NOTE: This assumes obs.hand_p0 is present/meaningful when obs.to_act == 0.
-    If your server hides hand_p0 when to_act != 0 and include_private=False,
-    that's fine: we only call this on P0 turns.
-    """
+    """Encode an observation for P0."""
     hand = np.zeros(N_CARDS, dtype=np.float32)
     for cid in list(obs.hand_p0):
         if 0 <= int(cid) < N_CARDS:
@@ -194,27 +170,21 @@ def encode_obs_p0(obs: pb.Observation) -> np.ndarray:
 
     scalars = np.array(
         [
-            float(obs.phase) / 2.0,                 # phase in {0,1,2}
-            float(obs.stock_count) / 31.0,          # rough normalization
+            float(obs.phase) / 2.0,
+            float(obs.stock_count) / 31.0,
             float(obs.discard_count) / 31.0,
             ],
         dtype=np.float32,
     )
-
-    return np.concatenate([hand, discard, scalars], axis=0)
+    deadwood = np.array([float(obs.deadwood_p0) / 100.0], dtype=np.float32)
+    return np.concatenate([hand, discard, scalars, deadwood], axis=0)
 
 
 # -----------------------------
 # Reward handling configuration
 # -----------------------------
-
 @dataclass(frozen=True)
 class RewardConfig:
-    """
-    Controls how StepResponse.reward is interpreted.
-
-    Set EXACTLY ONE of these to True after you verify a terminal step.
-    """
     reward_from_p0_perspective: bool = True
     reward_from_actor_perspective: bool = False
 
@@ -224,14 +194,6 @@ def p0_reward_from_step(
         reward_from_server: float,
         actor_to_act_before_step: int,
 ) -> float:
-    """
-    Convert server reward into P0's perspective reward.
-
-    If server reward is from P0 perspective: return as-is.
-    If server reward is for the actor (player_to_act BEFORE step):
-      - if actor was P0, keep sign
-      - if actor was P1, flip sign (because that reward is "good for P1")
-    """
     if reward_cfg.reward_from_p0_perspective and not reward_cfg.reward_from_actor_perspective:
         return float(reward_from_server)
 
@@ -246,16 +208,7 @@ def p0_reward_from_step(
 # -----------------------------
 # PPO model
 # -----------------------------
-
 class ActorCritic(nn.Module):
-    """
-    Simple MLP Actor-Critic:
-      - actor outputs logits for N_ACTIONS
-      - critic outputs V(s)
-
-    We apply action masking outside the network.
-    """
-
     def __init__(self, obs_dim: int, n_actions: int, hidden: int = 256):
         super().__init__()
         self.shared = nn.Sequential(
@@ -268,12 +221,6 @@ class ActorCritic(nn.Module):
         self.critic = nn.Linear(hidden, 1)
 
     def forward(self, obs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        obs: [B, obs_dim]
-        returns:
-          logits: [B, n_actions]
-          values: [B]  (state value)
-        """
         z = self.shared(obs)
         logits = self.actor(z)
         values = self.critic(z).squeeze(-1)
@@ -281,22 +228,18 @@ class ActorCritic(nn.Module):
 
 
 def masked_categorical(logits: torch.Tensor, legal_mask: torch.Tensor) -> torch.distributions.Categorical:
-    """
-    Build a categorical distribution over actions with illegal actions masked out.
-
-    logits: [n_actions]
-    legal_mask: [n_actions] boolean tensor
-    """
-    # Replace illegal logits with a large negative number (acts like -inf for softmax).
     neg_inf = torch.finfo(logits.dtype).min
-    masked_logits = torch.where(legal_mask, logits, torch.tensor(neg_inf, device=logits.device, dtype=logits.dtype))
+    masked_logits = torch.where(
+        legal_mask,
+        logits,
+        torch.tensor(neg_inf, device=logits.device, dtype=logits.dtype),
+    )
     return torch.distributions.Categorical(logits=masked_logits)
 
 
 # -----------------------------
 # PPO buffer + advantage calc
 # -----------------------------
-
 @dataclass
 class Transition:
     obs: np.ndarray
@@ -309,15 +252,8 @@ class Transition:
 
 
 def compute_gae(transitions: List[Transition], gamma: float, lam: float) -> Tuple[np.ndarray, np.ndarray]:
-    """
-    Compute GAE advantages and returns for a flat list of transitions.
-
-    Each transition corresponds to ONE P0 decision step.
-    Terminal reward is assumed to be included in the last transition of the episode.
-    """
     n = len(transitions)
     adv = np.zeros(n, dtype=np.float32)
-    rets = np.zeros(n, dtype=np.float32)
 
     lastgaelam = 0.0
     next_value = 0.0
@@ -335,8 +271,6 @@ def compute_gae(transitions: List[Transition], gamma: float, lam: float) -> Tupl
         next_value = value
 
     rets = adv + np.array([tr.value for tr in transitions], dtype=np.float32)
-
-    # Normalize advantages
     adv = (adv - adv.mean()) / (adv.std() + 1e-8)
     return adv, rets
 
@@ -344,14 +278,7 @@ def compute_gae(transitions: List[Transition], gamma: float, lam: float) -> Tupl
 # -----------------------------
 # Opponent policy (baseline)
 # -----------------------------
-
 def opponent_policy_dumb(obs: pb.Observation, legal: List[pb.Action]) -> pb.Action:
-    """
-    Dumb opponent:
-      - gin if possible
-      - else knock if possible
-      - else random legal action
-    """
     for a in legal:
         if int(a.type) == int(pb.GIN):
             return a
@@ -364,19 +291,11 @@ def opponent_policy_dumb(obs: pb.Observation, legal: List[pb.Action]) -> pb.Acti
 # -----------------------------
 # gRPC environment wrapper
 # -----------------------------
-# This wrapper assumes your pb_grpc stub exposes methods:
-#   Reset(ResetRequest) -> ResetResponse
-#   Step(StepRequest) -> StepResponse
-#
-# If your service names differ, change GinClient accordingly.
-
 class GinClient:
-    """Thin gRPC client around your Reset/Step API."""
-
     def __init__(self, grpc_target: str):
-        import grpc  # local import so this file still imports without grpc installed
+        import grpc
         self.channel = grpc.insecure_channel(grpc_target)
-        self.stub = pb_grpc.GinEnvStub(self.channel)  # adjust class name if needed
+        self.stub = pb_grpc.GinEnvStub(self.channel)
 
     def reset(self, seed: int, include_private: bool = False, ruleset: str = "standard") -> Tuple[str, pb.Observation, List[pb.Action]]:
         req = pb.ResetRequest(seed=seed, ruleset=ruleset, include_private=include_private)
@@ -392,15 +311,12 @@ class GinClient:
 # -----------------------------
 # PPO training loop
 # -----------------------------
-
 @dataclass(frozen=True)
 class PPOConfig:
-    # rollout / update
-    rollout_steps: int = 4096          # number of P0 decisions per update
+    rollout_steps: int = 4096
     ppo_epochs: int = 4
     minibatch_size: int = 256
 
-    # RL params
     gamma: float = 0.99
     gae_lambda: float = 0.95
     clip_eps: float = 0.2
@@ -408,7 +324,6 @@ class PPOConfig:
     ent_coef: float = 0.01
     lr: float = 3e-4
 
-    # misc
     device: str = "cpu"
     seed: int = 0
 
@@ -421,7 +336,6 @@ def ppo_update(
         rets: np.ndarray,
         cfg: PPOConfig,
 ) -> Dict[str, float]:
-    """Run PPO updates on a collected rollout."""
     device = cfg.device
 
     obs_t = torch.tensor(np.stack([tr.obs for tr in transitions]), dtype=torch.float32, device=device)
@@ -445,27 +359,24 @@ def ppo_update(
         for start in range(0, n, cfg.minibatch_size):
             mb = idxs[start:start + cfg.minibatch_size]
 
-            logits, values = model(obs_t[mb])  # logits: [B, A], values: [B]
-            # Mask logits per-sample
+            logits, values = model(obs_t[mb])
             neg_inf = torch.finfo(logits.dtype).min
-            masked_logits = torch.where(mask_t[mb], logits, torch.tensor(neg_inf, device=device, dtype=logits.dtype))
+            masked_logits = torch.where(
+                mask_t[mb],
+                logits,
+                torch.tensor(neg_inf, device=device, dtype=logits.dtype),
+            )
 
             dist = torch.distributions.Categorical(logits=masked_logits)
             logp = dist.log_prob(act_t[mb])
             entropy = dist.entropy().mean()
 
-            # PPO ratio
             ratio = torch.exp(logp - old_logp_t[mb])
-
-            # Clipped surrogate objective
             unclipped = ratio * adv_t[mb]
             clipped = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_t[mb]
             policy_loss = -torch.min(unclipped, clipped).mean()
 
-            # Value loss
             value_loss = 0.5 * (ret_t[mb] - values).pow(2).mean()
-
-            # Approx KL (for logging)
             approx_kl = (old_logp_t[mb] - logp).mean()
 
             loss = policy_loss + cfg.vf_coef * value_loss - cfg.ent_coef * entropy
@@ -489,6 +400,10 @@ def ppo_update(
     }
 
 
+def _avg_last(xs) -> float:
+    return float(np.mean(xs)) if xs else 0.0
+
+
 def run_training(
         grpc_target: str,
         episodes: int,
@@ -497,19 +412,7 @@ def run_training(
         opponent_fn,
         include_private: bool = False,
 ) -> None:
-    """
-    Train PPO for a number of episodes.
-
-    We collect transitions ONLY when P0 acts.
-    P1 acts using opponent_fn and we do not record those steps.
-
-    Terminal reward handling:
-      - If the terminal reward arrives on a P1 step, we attach it to the last P0 transition.
-      - This is correct if the terminal reward is a final hand outcome attributable to the whole episode.
-    """
     CKPT_DIR = "gin_bot/checkpoints"
-    #CKPT_EP_DIR = f"{CKPT_DIR}/opponent_policy_dumb/episodes"
-    #CKPT_LATEST = f"{CKPT_DIR}/opponent_policy_dumb/ppo_latest.pt"
     DUMB_LATEST = f"{CKPT_DIR}/opponent_policy_dumb/ppo_latest.pt"
     CKPT_EP_DIR = f"{CKPT_DIR}/opponent_pick_action_heuristic/episodes"
     CKPT_LATEST = f"{CKPT_DIR}/opponent_pick_action_heuristic/ppo_latest.pt"
@@ -525,28 +428,30 @@ def run_training(
     model = ActorCritic(obs_dim=OBS_DIM, n_actions=N_ACTIONS).to(ppo_cfg.device)
     optimizer = optim.Adam(model.parameters(), lr=ppo_cfg.lr)
 
-    episode_counter = load_latest_model_params(CKPT_LATEST, DUMB_LATEST, model, optimizer, ppo_cfg)
+    #episode_counter = load_latest_model_params(CKPT_LATEST, DUMB_LATEST, model, optimizer, ppo_cfg)
+    episode_counter = load_latest_model_allow_obs_expansion(CKPT_LATEST, model, optimizer, ppo_cfg.device)
 
     rollout: List[Transition] = []
-    episode_returns: List[float] = []
 
-    def mixed_opponent(obs: pb.Observation, legal: List[pb.Action]) -> pb.Action:
-        # Start with lots of dumb to stabilize; slowly anneal to heuristic.
-        # p_dumb goes from 0.5 down to 0.1 over 50k episodes (tune as you like).
+    # rolling stats (last 50)
+    ret_all = deque(maxlen=50)
+    ret_dumb = deque(maxlen=50)
+    ret_heur = deque(maxlen=50)
+
+    def mixed_opponent(obs: pb.Observation, legal: List[pb.Action]) -> Tuple[pb.Action, str]:
+        # p_dumb anneals 0.5 -> 0.1 over 50k episodes
         t = episode_counter
         p_dumb = max(0.1, 0.5 - (0.4 * (t / 50000.0)))
         if random.random() < p_dumb:
-            return opponent_policy_dumb(obs, legal)
-        return opponent_fn(obs, legal)  # your heuristic
-
+            return opponent_policy_dumb(obs, legal), "dumb"
+        return opponent_fn(obs, legal), "heur"
 
     def sample_action(obs_vec: np.ndarray, legal: List[pb.Action]) -> Tuple[int, float, float, np.ndarray]:
-        """Sample an action index from masked policy. Returns (act_idx, logp, value, mask)."""
         model.eval()
         with torch.no_grad():
             obs_t = torch.tensor(obs_vec, dtype=torch.float32, device=ppo_cfg.device).unsqueeze(0)
             logits, value = model(obs_t)
-            logits = logits.squeeze(0)  # [A]
+            logits = logits.squeeze(0)
 
             mask_np = legal_mask_from_actions(legal)
             mask_t = torch.tensor(mask_np, dtype=torch.bool, device=ppo_cfg.device)
@@ -560,16 +465,16 @@ def run_training(
         episode_seed = ppo_cfg.seed + episode_counter + 1
         session_id, obs, legal = client.reset(seed=episode_seed, include_private=include_private)
 
-        # Track which rollout index is "the last P0 action" in this episode
         last_p0_transition_index: Optional[int] = None
         ep_return_p0 = 0.0
+        episode_opponent: Optional[str] = None
+        last_info: str = ""
 
         done = False
         while not done:
             to_act_before = int(obs.to_act)
 
             if to_act_before == 0:
-                # P0 decision => record for PPO
                 obs_vec = encode_obs_p0(obs)
                 act_idx, logp, value, mask_np = sample_action(obs_vec, legal)
                 chosen_action = index_to_action(act_idx)
@@ -579,11 +484,9 @@ def run_training(
                     action=chosen_action,
                     include_private=include_private,
                 )
+                last_info = info
 
-                # Convert server reward to P0 perspective
                 reward_p0 = p0_reward_from_step(reward_cfg, reward_raw, actor_to_act_before_step=to_act_before)
-
-                # Terminal-only reward expected; often 0 until done=True
                 ep_return_p0 += reward_p0
 
                 tr = Transition(
@@ -600,15 +503,17 @@ def run_training(
 
                 obs, legal = next_obs, next_legal
             else:
-                # P1 acts using opponent policy; do NOT record transitions
-                opp_action = mixed_opponent(obs, legal)
+                opp_action, opp_tag = mixed_opponent(obs, legal)
+                if episode_opponent is None:
+                    episode_opponent = opp_tag
+
                 next_obs, reward_raw, done, info, next_legal = client.step(
                     session_id=session_id,
                     action=opp_action,
                     include_private=include_private,
                 )
+                last_info = info
 
-                # If terminal reward arrives here, attach to last P0 transition
                 if done and last_p0_transition_index is not None:
                     reward_p0 = p0_reward_from_step(reward_cfg, reward_raw, actor_to_act_before_step=to_act_before)
                     rollout[last_p0_transition_index].reward += reward_p0
@@ -617,59 +522,57 @@ def run_training(
 
                 obs, legal = next_obs, next_legal
 
-            # If rollout is big enough, update PPO
             if len(rollout) >= ppo_cfg.rollout_steps:
                 model.train()
                 batch = rollout[:ppo_cfg.rollout_steps]
                 adv, rets = compute_gae(batch, gamma=ppo_cfg.gamma, lam=ppo_cfg.gae_lambda)
                 stats = ppo_update(model, optimizer, batch, adv, rets, ppo_cfg)
-                # ✅ Keep leftovers instead of clearing everything, so last_p0_transition_index stays valid.
+
                 consumed = ppo_cfg.rollout_steps
                 rollout = rollout[consumed:]
 
-
-                # If we were tracking an index into rollout, shift it by what we consumed.
                 if last_p0_transition_index is not None:
                     last_p0_transition_index -= consumed
                     if last_p0_transition_index < 0:
-                        # We consumed it; safest is to stop trying to attach terminal reward later.
                         last_p0_transition_index = None
 
-
-                avg_ep = float(np.mean(episode_returns[-50:])) if episode_returns else 0.0
                 print(
                     f"[update] episodes={episode_counter} "
-                    f"avg_return_last50={avg_ep:.2f} "
+                    f"avg_all_last50={_avg_last(ret_all):.2f} "
+                    f"avg_dumb_last50={_avg_last(ret_dumb):.2f} "
+                    f"avg_heur_last50={_avg_last(ret_heur):.2f} "
                     f"policy_loss={stats['policy_loss']:.3f} "
                     f"value_loss={stats['value_loss']:.3f} "
                     f"entropy={stats['entropy']:.3f} "
                     f"kl={stats['approx_kl']:.4f}"
                 )
                 torch.save(
-                    {
-                        "model_state_dict": model.state_dict(),
-                        "optimizer_state_dict": optimizer.state_dict(),
-                        "episode": episode_counter,
-                    },
+                    {"model_state_dict": model.state_dict(), "optimizer_state_dict": optimizer.state_dict(), "episode": episode_counter},
                     CKPT_LATEST,
                 )
                 torch.save(
-                    {
-                        "model_state_dict": model.state_dict(),
-                        "optimizer_state_dict": optimizer.state_dict(),
-                        "episode": episode_counter,
-                    },
+                    {"model_state_dict": model.state_dict(), "optimizer_state_dict": optimizer.state_dict(), "episode": episode_counter},
                     f"{CKPT_EP_DIR}/ppo_ep_{episode_counter}.pt",
                 )
 
-        episode_returns.append(ep_return_p0)
+        # end episode bookkeeping
+        ret_all.append(ep_return_p0)
+        if episode_opponent == "dumb":
+            ret_dumb.append(ep_return_p0)
+        elif episode_opponent == "heur":
+            ret_heur.append(ep_return_p0)
+
         episode_counter += 1
 
         if episode_counter % 50 == 0:
-            avg50 = float(np.mean(episode_returns[-50:]))
-            print(f"[episode] {episode_counter} avg_return_last50={avg50:.2f}")
+            print(
+                f"[episode] {episode_counter} "
+                f"avg_all_last50={_avg_last(ret_all):.2f} "
+                f"avg_dumb_last50={_avg_last(ret_dumb):.2f} "
+                f"avg_heur_last50={_avg_last(ret_heur):.2f} "
+                f"last_info={last_info}"
+            )
 
-    # Final update if leftover rollout
     if rollout:
         model.train()
         adv, rets = compute_gae(rollout, gamma=ppo_cfg.gamma, lam=ppo_cfg.gae_lambda)
@@ -682,29 +585,150 @@ def load_latest_model_params(CKPT_LATEST, DUMB_LATEST, model, optimizer, ppo_cfg
         ckpt = torch.load(CKPT_LATEST, map_location=ppo_cfg.device)
         model.load_state_dict(ckpt["model_state_dict"])
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-        episode_counter = ckpt["episode"]
+        episode_counter = int(ckpt.get("episode", 0))
         print(f"Resumed from checkpoint at episode {episode_counter}")
-    elif os.path.exists(DUMB_LATEST):
+        return episode_counter
+
+    if os.path.exists(DUMB_LATEST):
         ckpt = torch.load(DUMB_LATEST, map_location=ppo_cfg.device)
         model.load_state_dict(ckpt["model_state_dict"])
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-        last_dumb_episode = ckpt["episode"]
-        episode_counter = 0
+        last_dumb_episode = int(ckpt.get("episode", 0))
         print(f"Beginning New Curriculum with latest params from opponent_policy_dumb episode {last_dumb_episode}")
+        return 0
+
+    return 0
+
+def load_latest_model_allow_obs_expansion(path: str, model: ActorCritic, optimizer, device: str) -> int:
+    if not os.path.exists(path):
+        return 0
+
+    ckpt = torch.load(path, map_location=device)
+    sd = ckpt["model_state_dict"]
+
+    # Expand first layer if needed: shared[0] is first Linear in your nn.Sequential
+    w_key = "shared.0.weight"
+    b_key = "shared.0.bias"
+    if w_key in sd:
+        old_w = sd[w_key]
+        new_w = model.state_dict()[w_key]
+        if old_w.shape[1] != new_w.shape[1]:
+            # Only support +k expansion
+            if old_w.shape[0] != new_w.shape[0] or old_w.shape[1] > new_w.shape[1]:
+                raise ValueError(f"Incompatible first layer: ckpt {old_w.shape} vs model {new_w.shape}")
+
+            expanded = new_w.clone()
+            expanded[:, : old_w.shape[1]] = old_w
+            # remaining columns already init'd; optionally zero them:
+            expanded[:, old_w.shape[1] :] = 0.0
+            sd[w_key] = expanded
+
+    model.load_state_dict(sd, strict=False)
+    optimizer.state.clear()
+    #optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+    ep = int(ckpt.get("episode", 0))
+    print(f"Resumed from checkpoint at episode {ep} (obs-dim expansion supported)")
+    return ep
 
 
-        ...
 
+# -----------------------------
+# Eval
+# -----------------------------
+def greedy_action(model: ActorCritic, obs_vec: np.ndarray, legal: List[pb.Action], device: str) -> int:
+    """Deterministic eval: argmax over masked logits."""
+    model.eval()
+    with torch.no_grad():
+        obs_t = torch.tensor(obs_vec, dtype=torch.float32, device=device).unsqueeze(0)
+        logits, _ = model(obs_t)
+        logits = logits.squeeze(0)
+
+        mask_np = legal_mask_from_actions(legal)
+        mask_t = torch.tensor(mask_np, dtype=torch.bool, device=device)
+
+        neg_inf = torch.finfo(logits.dtype).min
+        masked_logits = torch.where(mask_t, logits, torch.tensor(neg_inf, device=device, dtype=logits.dtype))
+        return int(torch.argmax(masked_logits).item())
+
+
+def run_eval(
+        grpc_target: str,
+        games: int,
+        ppo_cfg: PPOConfig,
+        reward_cfg: RewardConfig,
+        checkpoint_path: str,
+        opponent_name: str,
+        include_private: bool = False,
+) -> None:
+    client = GinClient(grpc_target)
+    model = ActorCritic(obs_dim=OBS_DIM, n_actions=N_ACTIONS).to(ppo_cfg.device)
+
+    if not os.path.exists(checkpoint_path):
+        raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
+
+    ckpt = torch.load(checkpoint_path, map_location=ppo_cfg.device)
+    model.load_state_dict(ckpt["model_state_dict"])
+
+    opp_name = opponent_name.lower()
+    if opp_name == "dumb":
+        opp_fn = opponent_policy_dumb
+    elif opp_name in ("heur", "heuristic"):
+        opp_fn = pick_action_heuristic
+        opp_name = "heur"
     else:
-        episode_counter = 0
+        raise ValueError("eval_opponent must be 'dumb' or 'heur'")
 
-    return episode_counter
+    scores: List[float] = []
+    endings: Dict[str, int] = {}
+
+    for i in range(games):
+        seed = ppo_cfg.seed + 1_000_000 + i
+        session_id, obs, legal = client.reset(seed=seed, include_private=include_private)
+
+        done = False
+        ep_return_p0 = 0.0
+        last_info = ""
+
+        while not done:
+            to_act_before = int(obs.to_act)
+
+            if to_act_before == 0:
+                obs_vec = encode_obs_p0(obs)
+                act_idx = greedy_action(model, obs_vec, legal, ppo_cfg.device)
+                chosen_action = index_to_action(act_idx)
+
+                next_obs, reward_raw, done, info, next_legal = client.step(
+                    session_id=session_id,
+                    action=chosen_action,
+                    include_private=include_private,
+                )
+                last_info = info
+                ep_return_p0 += p0_reward_from_step(reward_cfg, reward_raw, actor_to_act_before_step=to_act_before)
+                obs, legal = next_obs, next_legal
+            else:
+                opp_action = opp_fn(obs, legal)
+                next_obs, reward_raw, done, info, next_legal = client.step(
+                    session_id=session_id,
+                    action=opp_action,
+                    include_private=include_private,
+                )
+                last_info = info
+                if done:
+                    ep_return_p0 += p0_reward_from_step(reward_cfg, reward_raw, actor_to_act_before_step=to_act_before)
+                obs, legal = next_obs, next_legal
+
+        scores.append(ep_return_p0)
+        endings[last_info] = endings.get(last_info, 0) + 1
+        print(f"[eval] game={i+1}/{games} opp={opp_name} score={ep_return_p0:.2f} info={last_info}")
+
+    print(f"[eval summary] opp={opp_name} games={games} mean={float(np.mean(scores)):.2f} std={float(np.std(scores)):.2f}")
+    for k, v in sorted(endings.items(), key=lambda kv: kv[1], reverse=True)[:10]:
+        print(f"[eval ending] count={v} info={k}")
 
 
 # -----------------------------
 # Main
 # -----------------------------
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--grpc_target", type=str, required=True, help="gRPC target like localhost:50051")
@@ -712,19 +736,41 @@ def main():
     parser.add_argument("--device", type=str, default="cpu")
     parser.add_argument("--include_private", action="store_true", help="If set, server includes both hands (NOT fair).")
 
-    # Reward semantics toggle (set exactly one)
+    # reward semantics toggle
     parser.add_argument("--reward_p0_perspective", action="store_true", help="Reward is always from P0 perspective.")
     parser.add_argument("--reward_actor_perspective", action="store_true", help="Reward is for actor before step.")
 
+    # eval mode
+    parser.add_argument("--eval", action="store_true", help="Run evaluation instead of training.")
+    parser.add_argument("--eval_games", type=int, default=200)
+    parser.add_argument("--eval_opponent", type=str, default="heur", help="dumb|heur")
+    parser.add_argument(
+        "--checkpoint",
+        type=str,
+        default="gin_bot/checkpoints/opponent_pick_action_heuristic/ppo_latest.pt",
+        help="Checkpoint path to load for eval",
+    )
+
     args = parser.parse_args()
 
-    # Default: assume P0 perspective unless user overrides.
     reward_cfg = RewardConfig(
         reward_from_p0_perspective=bool(args.reward_p0_perspective or not args.reward_actor_perspective),
         reward_from_actor_perspective=bool(args.reward_actor_perspective),
     )
 
     ppo_cfg = PPOConfig(device=args.device)
+
+    if args.eval:
+        run_eval(
+            grpc_target=args.grpc_target,
+            games=args.eval_games,
+            ppo_cfg=ppo_cfg,
+            reward_cfg=reward_cfg,
+            checkpoint_path=args.checkpoint,
+            opponent_name=args.eval_opponent,
+            include_private=args.include_private,
+        )
+        return
 
     run_training(
         grpc_target=args.grpc_target,
@@ -734,6 +780,7 @@ def main():
         opponent_fn=pick_action_heuristic,
         include_private=args.include_private,
     )
+
 
 if __name__ == "__main__":
     main()
