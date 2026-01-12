@@ -165,10 +165,34 @@ def legal_mask_from_actions(
 # Observation encoding
 # -----------------------------
 OBS_HAND_DIM = 52
-OBS_DISCARD_DIM = 52
-OBS_SCALAR_DIM = 3
+OBS_DISCARD_TOP_DIM = 52
+OBS_DISCARD_PILE_DIM = 52
+OBS_OPP_DISCARD_DIM = 52
+OBS_OPP_PICKUP_DIM = 52
+OBS_SCALAR_DIM = 5
 OBS_DEADWOOD_DIM = 1
-OBS_DIM = OBS_HAND_DIM + OBS_DISCARD_DIM + OBS_SCALAR_DIM + OBS_DEADWOOD_DIM
+OBS_DIM = (
+    OBS_HAND_DIM
+    + OBS_DISCARD_TOP_DIM
+    + OBS_DISCARD_PILE_DIM
+    + OBS_OPP_DISCARD_DIM
+    + OBS_OPP_PICKUP_DIM
+    + OBS_SCALAR_DIM
+    + OBS_DEADWOOD_DIM
+)
+
+
+def _mask_from_obs_field(values) -> np.ndarray:
+    mask = np.zeros(N_CARDS, dtype=np.float32)
+    if len(values) == N_CARDS:
+        for idx, v in enumerate(values):
+            if int(v) != 0:
+                mask[idx] = 1.0
+    else:
+        for cid in list(values):
+            if 0 <= int(cid) < N_CARDS:
+                mask[int(cid)] = 1.0
+    return mask
 
 
 def encode_obs_p0(obs: pb.Observation) -> np.ndarray:
@@ -178,21 +202,30 @@ def encode_obs_p0(obs: pb.Observation) -> np.ndarray:
         if 0 <= int(cid) < N_CARDS:
             hand[int(cid)] = 1.0
 
-    discard = np.zeros(N_CARDS, dtype=np.float32)
+    discard_top = np.zeros(N_CARDS, dtype=np.float32)
     if int(obs.discard_top) != -1 and 0 <= int(obs.discard_top) < N_CARDS:
-        discard[int(obs.discard_top)] = 1.0
+        discard_top[int(obs.discard_top)] = 1.0
+
+    discard_pile = _mask_from_obs_field(list(obs.discard_pile))
+    opp_discards = _mask_from_obs_field(list(obs.opp_discards))
+    opp_pickups = _mask_from_obs_field(list(obs.opp_discard_pickups))
 
     scalars = np.array(
         [
             float(obs.phase) / 2.0,
             float(obs.stock_count) / 31.0,
             float(obs.discard_count) / 31.0,
+            float(obs.turn_count) / 31.0,
+            float(obs.draw_count) / 31.0,
             ],
         dtype=np.float32,
     )
 
     deadwood = np.array([float(obs.deadwood_p0) / 100.0], dtype=np.float32)
-    return np.concatenate([hand, discard, scalars, deadwood], axis=0)
+    return np.concatenate(
+        [hand, discard_top, discard_pile, opp_discards, opp_pickups, scalars, deadwood],
+        axis=0,
+    )
 
 
 # -----------------------------
@@ -644,6 +677,7 @@ def load_latest_model_allow_obs_expansion(path: str, model: ActorCritic, optimiz
 
     # Expand first layer if needed: shared[0] is first Linear in nn.Sequential
     w_key = "shared.0.weight"
+    expanded_obs = False
     if w_key in sd:
         old_w = sd[w_key]
         new_w = model.state_dict()[w_key]
@@ -655,15 +689,19 @@ def load_latest_model_allow_obs_expansion(path: str, model: ActorCritic, optimiz
             expanded[:, : old_w.shape[1]] = old_w
             expanded[:, old_w.shape[1]:] = 0.0
             sd[w_key] = expanded
+            expanded_obs = True
 
     model.load_state_dict(sd, strict=False)
 
     opt_sd = ckpt.get("optimizer_state_dict")
     if opt_sd is not None:
-        try:
-            optimizer.load_state_dict(opt_sd)
-        except Exception:
+        if expanded_obs:
             optimizer.state.clear()
+        else:
+            try:
+                optimizer.load_state_dict(opt_sd)
+            except Exception:
+                optimizer.state.clear()
 
     ep = int(ckpt.get("episode", 0))
     print(f"Resumed from checkpoint {path} at episode {ep} (obs-dim expansion supported)")

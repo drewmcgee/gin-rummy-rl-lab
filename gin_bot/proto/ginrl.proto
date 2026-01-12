@@ -78,6 +78,15 @@ message Observation {
   int32 stock_count = 3;
   int32 discard_top = 4;     // -1 if empty
   int32 discard_count = 5;
+  // Mask over cards currently in discard pile excluding the top card (52 entries of 0/1).
+  repeated int32 discard_pile = 12;
+  // Mask over cards discarded by opponent (52 entries of 0/1).
+  repeated int32 opp_discards = 13;
+  // Mask over cards opponent picked up from discard (52 entries of 0/1).
+  repeated int32 opp_discard_pickups = 14;
+  // Turn/draw counters (normalize client-side as needed).
+  int32 turn_count = 15;
+  int32 draw_count = 16;
 
   // Hands:
   // If include_private=true, include actual ids for both.
