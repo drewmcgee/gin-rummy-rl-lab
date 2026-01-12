@@ -106,6 +106,7 @@ public final class GinEngine {
         int card = s.stock.remove(s.stock.size() - 1);
         s.hand(s.toAct).add(card);
         s.phase = Phase.NEED_DISCARD;
+        s.drawCount++;
     }
 
     private void doDrawDiscard(GameState s) {
@@ -114,6 +115,8 @@ public final class GinEngine {
         int card = s.discard.remove(s.discard.size() - 1);
         s.hand(s.toAct).add(card);
         s.phase = Phase.NEED_DISCARD;
+        recordDiscardPickup(s, s.toAct, card);
+        s.drawCount++;
     }
 
     private void doDiscard(GameState s, int cardId) {
@@ -124,6 +127,8 @@ public final class GinEngine {
         if (!removed) throw new IllegalArgumentException("Card not in hand: " + cardId);
 
         s.discard.add(cardId);
+        recordDiscard(s, s.toAct, cardId);
+        s.turnCount++;
 
         if (s.stock.isEmpty()) {
             endByStockExhaustion(s);
@@ -146,6 +151,8 @@ public final class GinEngine {
         boolean removed = hand.remove((Integer) discardCardId);
         if (!removed) throw new IllegalArgumentException("Card not in hand: " + discardCardId);
         s.discard.add(discardCardId);
+        recordDiscard(s, knocker, discardCardId);
+        s.turnCount++;
 
         int kd = evalDeadwood(hand).minDeadwood();
         if (kd > s.rules.knockThreshold()) throw new IllegalStateException("Not eligible to knock");
@@ -175,6 +182,8 @@ public final class GinEngine {
         boolean removed = hand.remove((Integer) discardCardId);
         if (!removed) throw new IllegalArgumentException("Card not in hand: " + discardCardId);
         s.discard.add(discardCardId);
+        recordDiscard(s, ginner, discardCardId);
+        s.turnCount++;
 
         int gd = evalDeadwood(hand).minDeadwood();
         if (gd != 0) throw new IllegalStateException("Not gin");
@@ -204,6 +213,22 @@ public final class GinEngine {
         s.phase = Phase.HAND_OVER;
         s.terminalReason = reason;
         s.rewardP0 = rewardP0;
+    }
+
+    private void recordDiscard(GameState s, Player p, int cardId) {
+        if (p == Player.P0) {
+            s.discardsP0[cardId] = true;
+        } else {
+            s.discardsP1[cardId] = true;
+        }
+    }
+
+    private void recordDiscardPickup(GameState s, Player p, int cardId) {
+        if (p == Player.P0) {
+            s.discardPickupsP0[cardId] = true;
+        } else {
+            s.discardPickupsP1[cardId] = true;
+        }
     }
 
     private int scoreFromP0Perspective(Player scorer, int scoreForScorer) {

@@ -137,6 +137,21 @@ public class GinEnvService extends GinEnvGrpc.GinEnvImplBase {
         b.setTerminalReason(s.terminalReason == null ? "" : s.terminalReason);
         b.setDeadwoodP0(p0_deadwood);
         b.setDeadwoodP1(p1_deadwood);
+        b.setTurnCount(s.turnCount);
+        b.setDrawCount(s.drawCount);
+
+        boolean[] discardPileMask = new boolean[52];
+        for (int i = 0; i < s.discard.size() - 1; i++) {
+            int cardId = s.discard.get(i);
+            discardPileMask[cardId] = true;
+        }
+        b.addAllDiscardPile(toMask(discardPileMask));
+
+        Player opponent = s.toAct.other();
+        boolean[] oppDiscards = (opponent == Player.P0) ? s.discardsP0 : s.discardsP1;
+        boolean[] oppPickups = (opponent == Player.P0) ? s.discardPickupsP0 : s.discardPickupsP1;
+        b.addAllOppDiscards(toMask(oppDiscards));
+        b.addAllOppDiscardPickups(toMask(oppPickups));
 
 
 
@@ -150,5 +165,13 @@ public class GinEnvService extends GinEnvGrpc.GinEnvImplBase {
         }
 
         return b.build();
+    }
+
+    private static List<Integer> toMask(boolean[] mask) {
+        List<Integer> out = new ArrayList<>(mask.length);
+        for (boolean value : mask) {
+            out.add(value ? 1 : 0);
+        }
+        return out;
     }
 }
