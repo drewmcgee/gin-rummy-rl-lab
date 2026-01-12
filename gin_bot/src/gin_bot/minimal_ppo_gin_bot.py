@@ -416,8 +416,10 @@ def run_training(
     DUMB_LATEST = f"{CKPT_DIR}/opponent_policy_dumb/ppo_latest.pt"
     CKPT_EP_DIR = f"{CKPT_DIR}/opponent_pick_action_heuristic/episodes"
     CKPT_LATEST = f"{CKPT_DIR}/opponent_pick_action_heuristic/ppo_latest.pt"
+    CKPT_NEXT = f"{CKPT_DIR}/opponent_pick_action_heuristic_with_deadwood_shaping/ppo_latest.pt"
     os.makedirs(CKPT_DIR, exist_ok=True)
     os.makedirs(CKPT_EP_DIR, exist_ok=True)
+    os.makedirs(f"{CKPT_DIR}/opponent_pick_action_heuristic_with_deadwood_shaping", exist_ok=True)
 
     torch.manual_seed(ppo_cfg.seed)
     np.random.seed(ppo_cfg.seed)
@@ -429,7 +431,7 @@ def run_training(
     optimizer = optim.Adam(model.parameters(), lr=ppo_cfg.lr)
 
     #episode_counter = load_latest_model_params(CKPT_LATEST, DUMB_LATEST, model, optimizer, ppo_cfg)
-    episode_counter = load_latest_model_allow_obs_expansion(CKPT_LATEST, model, optimizer, ppo_cfg.device)
+    episode_counter = load_latest_model_allow_obs_expansion(CKPT_NEXT, model, optimizer, ppo_cfg.device)
 
     rollout: List[Transition] = []
 
@@ -437,6 +439,9 @@ def run_training(
     ret_all = deque(maxlen=50)
     ret_dumb = deque(maxlen=50)
     ret_heur = deque(maxlen=50)
+
+    def p_dumb_for_episode(t: int) -> float:
+        return max(0.1, 0.5 - (0.4 * (t / 50000.0)))
 
     def mixed_opponent(obs: pb.Observation, legal: List[pb.Action]) -> Tuple[pb.Action, str]:
         # p_dumb anneals 0.5 -> 0.1 over 50k episodes
@@ -465,9 +470,15 @@ def run_training(
         episode_seed = ppo_cfg.seed + episode_counter + 1
         session_id, obs, legal = client.reset(seed=episode_seed, include_private=include_private)
 
+        p_dumb = p_dumb_for_episode(episode_counter)
+        use_dumb = (random.random() < p_dumb)
+        episode_opponent = "dumb" if use_dumb else "heur"
+
+        def episode_opponent_policy(obs: pb.Observation, legal: List[pb.Action]) -> pb.Action:
+            return opponent_policy_dumb(obs, legal) if use_dumb else opponent_fn(obs, legal)
+
         last_p0_transition_index: Optional[int] = None
         ep_return_p0 = 0.0
-        episode_opponent: Optional[str] = None
         last_info: str = ""
 
         done = False
@@ -475,6 +486,7 @@ def run_training(
             to_act_before = int(obs.to_act)
 
             if to_act_before == 0:
+
                 obs_vec = encode_obs_p0(obs)
                 act_idx, logp, value, mask_np = sample_action(obs_vec, legal)
                 chosen_action = index_to_action(act_idx)
@@ -486,7 +498,14 @@ def run_training(
                 )
                 last_info = info
 
+                dw_before = int(obs.deadwood_p0)
+                dw_after = int(next_obs.deadwood_p0)
+                k = 0.1  # start 0.05–0.2
+                shape = k * float(dw_before - dw_after)
+                shape = float(np.clip(shape, -2.0, 2.0))
+
                 reward_p0 = p0_reward_from_step(reward_cfg, reward_raw, actor_to_act_before_step=to_act_before)
+                reward_p0 += shape
                 ep_return_p0 += reward_p0
 
                 tr = Transition(
@@ -503,9 +522,7 @@ def run_training(
 
                 obs, legal = next_obs, next_legal
             else:
-                opp_action, opp_tag = mixed_opponent(obs, legal)
-                if episode_opponent is None:
-                    episode_opponent = opp_tag
+                opp_action = episode_opponent_policy(obs, legal)
 
                 next_obs, reward_raw, done, info, next_legal = client.step(
                     session_id=session_id,
@@ -548,7 +565,7 @@ def run_training(
                 )
                 torch.save(
                     {"model_state_dict": model.state_dict(), "optimizer_state_dict": optimizer.state_dict(), "episode": episode_counter},
-                    CKPT_LATEST,
+                   CKPT_NEXT,
                 )
                 torch.save(
                     {"model_state_dict": model.state_dict(), "optimizer_state_dict": optimizer.state_dict(), "episode": episode_counter},
