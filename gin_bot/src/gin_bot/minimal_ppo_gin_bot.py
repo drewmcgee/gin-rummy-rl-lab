@@ -231,11 +231,7 @@ def encode_obs_p0(obs: pb.Observation) -> np.ndarray:
 # -----------------------------
 # Hand evaluation (client-side)
 # -----------------------------
-# We compute:
-#   - min_deadwood: minimum possible deadwood given optimal meld grouping
-#   - melded_count: number of cards covered by melds in that optimal grouping
-#
-# This enables dense shaping that correlates with pursuing gin.
+# We compute structural features (melds, near-melds, flexibility) for potential-based shaping.
 
 CARD_RANKS = [i % 13 for i in range(N_CARDS)]
 CARD_SUITS = [i // 13 for i in range(N_CARDS)]
@@ -257,17 +253,6 @@ def _hand_mask_from_obs(obs: pb.Observation) -> int:
         if 0 <= c < N_CARDS:
             m |= (1 << c)
     return m
-
-
-def _sum_deadwood_from_mask(mask: int) -> int:
-    s = 0
-    m = mask
-    while m:
-        lsb = m & -m
-        idx = lsb.bit_length() - 1
-        s += _rank_value(CARD_RANKS[idx])
-        m ^= lsb
-    return s
 
 
 def _precompute_meld_masks() -> List[int]:
@@ -310,8 +295,8 @@ def _precompute_meld_masks() -> List[int]:
 _MELD_MASKS: List[int] = _precompute_meld_masks()
 
 
-def evaluate_hand_min_deadwood_and_melded_count(hand_mask: int) -> Tuple[int, int]:
-    """Return (min_deadwood, melded_count) for a 52-bit hand mask."""
+def evaluate_meld_structure(hand_mask: int) -> Tuple[int, int]:
+    """Return (melded_count, num_melds) maximizing melded_count then num_melds."""
     memo: Dict[int, Tuple[int, int]] = {}
 
     def dp(mask: int) -> Tuple[int, int]:
@@ -320,24 +305,112 @@ def evaluate_hand_min_deadwood_and_melded_count(hand_mask: int) -> Tuple[int, in
         if mask in memo:
             return memo[mask]
 
-        best_deadwood = _sum_deadwood_from_mask(mask)
         best_melded = 0
+        best_num_melds = 0
 
         for meld in _MELD_MASKS:
             if (meld & mask) == meld:
                 rem = mask ^ meld
-                dw_rem, melded_rem = dp(rem)
-                dw = dw_rem
+                melded_rem, num_melds_rem = dp(rem)
                 melded = melded_rem + int(meld.bit_count())
+                num_melds = num_melds_rem + 1
 
-                if dw < best_deadwood or (dw == best_deadwood and melded > best_melded):
-                    best_deadwood = dw
+                if melded > best_melded or (melded == best_melded and num_melds > best_num_melds):
                     best_melded = melded
+                    best_num_melds = num_melds
 
-        memo[mask] = (best_deadwood, best_melded)
+        memo[mask] = (best_melded, best_num_melds)
         return memo[mask]
 
     return dp(hand_mask)
+
+
+@dataclass(frozen=True)
+class StructureStats:
+    melded_count: int
+    num_melds: int
+    pair_count: int
+    run2_count: int
+    flex_cards: int
+    singleton_penalty: float
+    phi: float
+
+
+def evaluate_structure(hand_mask: int) -> StructureStats:
+    cards: List[int] = []
+    m = hand_mask
+    while m:
+        lsb = m & -m
+        idx = lsb.bit_length() - 1
+        cards.append(idx)
+        m ^= lsb
+
+    if not cards:
+        return StructureStats(0, 0, 0, 0, 0, 0.0, 0.0)
+
+    rank_counts = [0] * 13
+    suit_rank = [[False] * 13 for _ in range(4)]
+    for cid in cards:
+        r = CARD_RANKS[cid]
+        s = CARD_SUITS[cid]
+        rank_counts[r] += 1
+        suit_rank[s][r] = True
+
+    pair_count = sum(1 for c in rank_counts if c == 2)
+
+    run2_count = 0
+    for s in range(4):
+        for r in range(12):
+            if suit_rank[s][r] and suit_rank[s][r + 1]:
+                run2_count += 1
+
+    melded_count, num_melds = evaluate_meld_structure(hand_mask)
+
+    flex_cards = 0
+    singleton_penalty = 0.0
+    for cid in cards:
+        r = CARD_RANKS[cid]
+        s = CARD_SUITS[cid]
+        run2_neighbors = 0
+        if r > 0 and suit_rank[s][r - 1]:
+            run2_neighbors += 1
+        if r < 12 and suit_rank[s][r + 1]:
+            run2_neighbors += 1
+
+        has_pair = rank_counts[r] >= 2
+        in_meld = False
+        if rank_counts[r] >= 3:
+            in_meld = True
+        if not in_meld:
+            left2 = r >= 2 and suit_rank[s][r - 1] and suit_rank[s][r - 2]
+            middle = r >= 1 and r < 12 and suit_rank[s][r - 1] and suit_rank[s][r + 1]
+            right2 = r < 11 and suit_rank[s][r + 1] and suit_rank[s][r + 2]
+            in_meld = left2 or middle or right2
+
+        potential_count = (1 if has_pair else 0) + run2_neighbors
+        if potential_count >= 2:
+            flex_cards += 1
+
+        if not in_meld and not has_pair and run2_neighbors == 0:
+            singleton_penalty += float(_rank_value(r)) / 10.0
+
+    phi = (
+        1.0 * melded_count
+        + 0.5 * num_melds
+        + 0.3 * pair_count
+        + 0.3 * run2_count
+        + 0.4 * flex_cards
+        - 0.4 * singleton_penalty
+    )
+    return StructureStats(
+        melded_count=melded_count,
+        num_melds=num_melds,
+        pair_count=pair_count,
+        run2_count=run2_count,
+        flex_cards=flex_cards,
+        singleton_penalty=singleton_penalty,
+        phi=phi,
+    )
 
 
 # -----------------------------
@@ -363,11 +436,9 @@ class RewardConfig:
     # Safety: clip terminal reward
     terminal_clip_abs: float = 30.0
 
-    # Dense shaping (keep meaningful vs terminal rewards)
-    meld_shaping_k: float = 0.2
-    meld_shaping_clip: float = 1.0
-    deadwood_shaping_k: float = 0.02
-    deadwood_shaping_clip: float = 0.5
+    # Potential-based shaping
+    shaping_clip_abs: float = 1.0
+    draw_stock_dominated_penalty: float = -0.5
 
 
 def p0_reward_from_step(
@@ -475,12 +546,18 @@ class Transition:
     legal_mask: np.ndarray
 
 
-def compute_gae(transitions: List[Transition], gamma: float, lam: float) -> Tuple[np.ndarray, np.ndarray]:
+def compute_gae(
+        transitions: List[Transition],
+        gamma: float,
+        lam: float,
+        *,
+        last_value: float = 0.0,
+) -> Tuple[np.ndarray, np.ndarray]:
     n = len(transitions)
     adv = np.zeros(n, dtype=np.float32)
 
     lastgaelam = 0.0
-    next_value = 0.0
+    next_value = float(last_value)
 
     for t in reversed(range(n)):
         done = transitions[t].done
@@ -669,6 +746,14 @@ def _trend_delta(xs: deque, window: int) -> float:
     return float(np.mean(recent) - np.mean(prev))
 
 
+def _is_action_type(a: pb.Action, action_type: int) -> bool:
+    return int(a.type) == int(action_type)
+
+
+def _ema_update(prev: Optional[float], value: float, alpha: float) -> float:
+    return value if prev is None else (alpha * value + (1.0 - alpha) * prev)
+
+
 def _ensure_dir(path: str) -> None:
     os.makedirs(path, exist_ok=True)
 
@@ -739,6 +824,7 @@ def run_training(
         save_episode_checkpoints: bool = False,
         include_private: bool = False,
         enable_tensorboard: bool = True,
+        phi_use_private: bool = True,
 ) -> None:
     """Train for `episodes_to_run` more episodes.
 
@@ -767,6 +853,7 @@ def run_training(
     random.seed(ppo_cfg.seed)
 
     client = GinClient(grpc_target)
+    obs_include_private = include_private or phi_use_private
 
     model = ActorCritic(obs_dim=OBS_DIM, n_actions=N_ACTIONS).to(ppo_cfg.device)
     optimizer = optim.Adam(model.parameters(), lr=ppo_cfg.lr)
@@ -794,6 +881,21 @@ def run_training(
     knock_rates = deque(maxlen=200)
     stock_rates = deque(maxlen=200)
     entropies = deque(maxlen=50)
+    phi_avg = deque(maxlen=50)
+    phi_melded = deque(maxlen=50)
+    phi_num_melds = deque(maxlen=50)
+    phi_pairs = deque(maxlen=50)
+    phi_run2 = deque(maxlen=50)
+    phi_flex = deque(maxlen=50)
+    phi_singleton = deque(maxlen=50)
+    phi_ema = None
+    phi_melded_ema = None
+    phi_num_melds_ema = None
+    phi_pairs_ema = None
+    phi_run2_ema = None
+    phi_flex_ema = None
+    phi_singleton_ema = None
+    phi_ema_alpha = 0.1
 
     # ---- curriculum knobs ----
     P_GIN_ONLY = 0.0  # set >0 to re-enable gin-only curriculum
@@ -827,7 +929,7 @@ def run_training(
 
     while episode_counter < target_episode:
         episode_seed = ppo_cfg.seed + episode_counter + 1
-        session_id, obs, legal = client.reset(seed=episode_seed, include_private=include_private)
+        session_id, obs, legal = client.reset(seed=episode_seed, include_private=obs_include_private)
 
         # Opponent fixed per episode
         p_dumb = p_dumb_for_episode(episode_counter)
@@ -852,6 +954,13 @@ def run_training(
         ep_entropy_count = 0
         ep_steps = 0
         p0_steps = 0
+        ep_phi_sum = 0.0
+        ep_melded_sum = 0.0
+        ep_num_melds_sum = 0.0
+        ep_pairs_sum = 0.0
+        ep_run2_sum = 0.0
+        ep_flex_sum = 0.0
+        ep_singleton_sum = 0.0
         last_info = ""
         terminal_reward_raw = 0.0
         terminal_actor = 0
@@ -870,10 +979,20 @@ def run_training(
                 )
                 chosen_action = index_to_action(act_idx)
 
+                hand_mask_before = _hand_mask_from_obs(obs)
+                stats_before = evaluate_structure(hand_mask_before)
+                ep_phi_sum += stats_before.phi
+                ep_melded_sum += stats_before.melded_count
+                ep_num_melds_sum += stats_before.num_melds
+                ep_pairs_sum += stats_before.pair_count
+                ep_run2_sum += stats_before.run2_count
+                ep_flex_sum += stats_before.flex_cards
+                ep_singleton_sum += stats_before.singleton_penalty
+
                 next_obs, reward_raw, done, info, next_legal = client.step(
                     session_id=session_id,
                     action=chosen_action,
-                    include_private=include_private,
+                    include_private=obs_include_private,
                 )
                 last_info = info
                 terminal_reward_raw = reward_raw
@@ -882,23 +1001,37 @@ def run_training(
                 ep_entropy_count += 1
                 p0_steps += 1
 
-                # Dense shaping (P0 turn):
-                # - Always: melded_count delta (encourages gin structure)
-                # - Non-gin-only episodes: also include deadwood-delta shaping
-                hand_mask_before = _hand_mask_from_obs(obs)
+                # Potential-based shaping (P0 turn)
                 hand_mask_after = _hand_mask_from_obs(next_obs)
+                if not phi_use_private and int(next_obs.to_act) != 0:
+                    # P0's hand is hidden after turn passes; reconstruct from action.
+                    if (
+                            _is_action_type(chosen_action, pb.DISCARD)
+                            or _is_action_type(chosen_action, pb.KNOCK)
+                            or _is_action_type(chosen_action, pb.GIN)
+                    ):
+                        cid = int(chosen_action.card_id)
+                        if 0 <= cid < N_CARDS:
+                            hand_mask_after = hand_mask_before & ~(1 << cid)
+                stats_after = evaluate_structure(hand_mask_after)
+                delta_phi = stats_after.phi - stats_before.phi
+                shape_reward = float(np.clip(delta_phi, -reward_cfg.shaping_clip_abs, reward_cfg.shaping_clip_abs))
 
-                dw_min_before, melded_before = evaluate_hand_min_deadwood_and_melded_count(hand_mask_before)
-                dw_min_after, melded_after = evaluate_hand_min_deadwood_and_melded_count(hand_mask_after)
-
-                # Keep dense shaping meaningful but below terminal rewards.
-                meld_shape = reward_cfg.meld_shaping_k * float(melded_after - melded_before)
-                meld_shape = float(np.clip(meld_shape, -reward_cfg.meld_shaping_clip, reward_cfg.meld_shaping_clip))
-
-                dw_shape = 0.0
-                if not gin_only_episode:
-                    dw_shape = reward_cfg.deadwood_shaping_k * float(dw_min_before - dw_min_after)
-                    dw_shape = float(np.clip(dw_shape, -reward_cfg.deadwood_shaping_clip, reward_cfg.deadwood_shaping_clip))
+                draw_penalty = 0.0
+                if _is_action_type(chosen_action, pb.DRAW_STOCK):
+                    can_draw_discard = any(_is_action_type(a, pb.DRAW_DISCARD) for a in legal)
+                    discard_top = int(obs.discard_top)
+                    if can_draw_discard and 0 <= discard_top < N_CARDS:
+                        hypot_mask = hand_mask_before | (1 << discard_top)
+                        stats_with_discard = evaluate_structure(hypot_mask)
+                        if (
+                                stats_with_discard.melded_count > stats_before.melded_count
+                                or stats_with_discard.num_melds > stats_before.num_melds
+                                or (stats_with_discard.pair_count + stats_with_discard.run2_count)
+                                > (stats_before.pair_count + stats_before.run2_count)
+                                or stats_with_discard.flex_cards > stats_before.flex_cards
+                        ):
+                            draw_penalty = reward_cfg.draw_stock_dominated_penalty
 
                 terminal_component = 0.0
                 if done:
@@ -909,10 +1042,10 @@ def run_training(
                         info=info,
                     )
 
-                reward_p0 = meld_shape + dw_shape + terminal_component
+                reward_p0 = shape_reward + draw_penalty + terminal_component
                 ep_return_p0 += reward_p0
-                ep_meld += meld_shape
-                ep_dw += dw_shape
+                ep_meld += shape_reward
+                ep_dw += draw_penalty
                 ep_terminal += terminal_component
 
                 rollout.append(
@@ -935,7 +1068,7 @@ def run_training(
                 next_obs, reward_raw, done, info, next_legal = client.step(
                     session_id=session_id,
                     action=opp_action,
-                    include_private=include_private,
+                    include_private=obs_include_private,
                 )
                 last_info = info
 
@@ -958,7 +1091,15 @@ def run_training(
             if len(rollout) >= ppo_cfg.rollout_steps:
                 model.train()
                 batch = rollout[: ppo_cfg.rollout_steps]
-                adv, rets = compute_gae(batch, gamma=ppo_cfg.gamma, lam=ppo_cfg.gae_lambda)
+                bootstrap_value = 0.0
+                if not batch[-1].done and len(rollout) > ppo_cfg.rollout_steps:
+                    bootstrap_value = float(rollout[ppo_cfg.rollout_steps].value)
+                adv, rets = compute_gae(
+                    batch,
+                    gamma=ppo_cfg.gamma,
+                    lam=ppo_cfg.gae_lambda,
+                    last_value=bootstrap_value,
+                )
                 stats = ppo_update(model, optimizer, batch, adv, rets, ppo_cfg)
 
                 rollout = rollout[ppo_cfg.rollout_steps:]
@@ -982,7 +1123,7 @@ def run_training(
                     f"[update] u={update_counter} ep={episode_counter}/{target_episode} "
                     f"ret50={_avg_last(ret_all):.2f} trend50={ret_trend:+.2f} "
                     f"win200={win_rate:.2f} gin200={_mean(gin_rates):.2f} knock200={_mean(knock_rates):.2f} "
-                    f"len50={_mean(ep_lens):.1f} "
+                    f"len50={_mean(ep_lens):.1f} phi50={_mean(phi_avg):.2f} phi_trend={_trend_delta(phi_avg, 25):+.2f} "
                     f"ploss={stats['policy_loss']:.3f} vloss={stats['value_loss']:.3f} "
                     f"ent={stats['entropy']:.3f} kl={stats['approx_kl']:.4f} "
                     f"best={best_metric:.2f}"
@@ -1012,6 +1153,20 @@ def run_training(
         ret_terminal.append(ep_terminal)
         ep_lens.append(ep_steps)
         entropies.append(ep_entropy_sum / max(ep_entropy_count, 1))
+        phi_avg.append(ep_phi_sum / max(p0_steps, 1))
+        phi_melded.append(ep_melded_sum / max(p0_steps, 1))
+        phi_num_melds.append(ep_num_melds_sum / max(p0_steps, 1))
+        phi_pairs.append(ep_pairs_sum / max(p0_steps, 1))
+        phi_run2.append(ep_run2_sum / max(p0_steps, 1))
+        phi_flex.append(ep_flex_sum / max(p0_steps, 1))
+        phi_singleton.append(ep_singleton_sum / max(p0_steps, 1))
+        phi_ema = _ema_update(phi_ema, phi_avg[-1], phi_ema_alpha)
+        phi_melded_ema = _ema_update(phi_melded_ema, phi_melded[-1], phi_ema_alpha)
+        phi_num_melds_ema = _ema_update(phi_num_melds_ema, phi_num_melds[-1], phi_ema_alpha)
+        phi_pairs_ema = _ema_update(phi_pairs_ema, phi_pairs[-1], phi_ema_alpha)
+        phi_run2_ema = _ema_update(phi_run2_ema, phi_run2[-1], phi_ema_alpha)
+        phi_flex_ema = _ema_update(phi_flex_ema, phi_flex[-1], phi_ema_alpha)
+        phi_singleton_ema = _ema_update(phi_singleton_ema, phi_singleton[-1], phi_ema_alpha)
 
         base_terminal = p0_reward_from_step(reward_cfg, terminal_reward_raw, terminal_actor)
         won = 1.0 if base_terminal > 0 else 0.0
@@ -1024,12 +1179,26 @@ def run_training(
 
         if tb_writer is not None:
             tb_writer.add_scalar("episode/return_total", ep_return_p0, episode_counter)
-            tb_writer.add_scalar("episode/return_meld", ep_meld, episode_counter)
-            tb_writer.add_scalar("episode/return_deadwood", ep_dw, episode_counter)
+            tb_writer.add_scalar("episode/return_shape", ep_meld, episode_counter)
+            tb_writer.add_scalar("episode/return_draw_penalty", ep_dw, episode_counter)
             tb_writer.add_scalar("episode/return_terminal", ep_terminal, episode_counter)
             tb_writer.add_scalar("episode/length", ep_steps, episode_counter)
             tb_writer.add_scalar("episode/p0_steps", p0_steps, episode_counter)
             tb_writer.add_scalar("episode/avg_entropy", entropies[-1], episode_counter)
+            tb_writer.add_scalar("episode/phi_avg", phi_avg[-1], episode_counter)
+            tb_writer.add_scalar("episode/phi_melded", phi_melded[-1], episode_counter)
+            tb_writer.add_scalar("episode/phi_num_melds", phi_num_melds[-1], episode_counter)
+            tb_writer.add_scalar("episode/phi_pairs", phi_pairs[-1], episode_counter)
+            tb_writer.add_scalar("episode/phi_run2", phi_run2[-1], episode_counter)
+            tb_writer.add_scalar("episode/phi_flex", phi_flex[-1], episode_counter)
+            tb_writer.add_scalar("episode/phi_singleton", phi_singleton[-1], episode_counter)
+            tb_writer.add_scalar("episode/phi_avg_ema", phi_ema, episode_counter)
+            tb_writer.add_scalar("episode/phi_melded_ema", phi_melded_ema, episode_counter)
+            tb_writer.add_scalar("episode/phi_num_melds_ema", phi_num_melds_ema, episode_counter)
+            tb_writer.add_scalar("episode/phi_pairs_ema", phi_pairs_ema, episode_counter)
+            tb_writer.add_scalar("episode/phi_run2_ema", phi_run2_ema, episode_counter)
+            tb_writer.add_scalar("episode/phi_flex_ema", phi_flex_ema, episode_counter)
+            tb_writer.add_scalar("episode/phi_singleton_ema", phi_singleton_ema, episode_counter)
             tb_writer.add_scalar("episode/win", won, episode_counter)
             tb_writer.add_scalar("episode/loss", lost, episode_counter)
             tb_writer.add_scalar("episode/gin", gin_rates[-1], episode_counter)
@@ -1037,6 +1206,7 @@ def run_training(
             tb_writer.add_scalar("episode/stock_empty", stock_rates[-1], episode_counter)
             tb_writer.add_scalar("episode/opponent_dumb", 1.0 if episode_opponent == "dumb" else 0.0, episode_counter)
             tb_writer.add_scalar("rolling/return50", _avg_last(ret_all), episode_counter)
+            tb_writer.add_scalar("rolling/phi50", _mean(phi_avg), episode_counter)
             tb_writer.add_scalar("rolling/win200", _mean(win_rates), episode_counter)
             tb_writer.add_scalar("rolling/gin200", _mean(gin_rates), episode_counter)
             tb_writer.add_scalar("rolling/knock200", _mean(knock_rates), episode_counter)
@@ -1046,13 +1216,18 @@ def run_training(
         episode_counter += 1
 
         if episode_counter % 50 == 0:
-            print(
-                f"[episode] {episode_counter}/{target_episode} "
-                f"ret50={_avg_last(ret_all):.2f} meld50={_mean(ret_meld):.2f} dw50={_mean(ret_dw):.2f} term50={_mean(ret_terminal):.2f} "
-                f"win200={_mean(win_rates):.2f} gin200={_mean(gin_rates):.2f} knock200={_mean(knock_rates):.2f} "
-                f"len50={_mean(ep_lens):.1f} ent50={_mean(entropies):.3f} "
-                f"last_end={last_info}"
-            )
+                print(
+                    f"[episode] {episode_counter}/{target_episode} "
+                    f"ret50={_avg_last(ret_all):.2f} phi50={_mean(phi_avg):.2f} "
+                    f"m50={_mean(phi_melded):.2f} n50={_mean(phi_num_melds):.2f} "
+                    f"p50={_mean(phi_pairs):.2f} r50={_mean(phi_run2):.2f} "
+                    f"f50={_mean(phi_flex):.2f} s50={_mean(phi_singleton):.2f} "
+                    f"phi_ema={phi_ema:.2f} "
+                    f"shape50={_mean(ret_meld):.2f} pen50={_mean(ret_dw):.2f} term50={_mean(ret_terminal):.2f} "
+                    f"win200={_mean(win_rates):.2f} gin200={_mean(gin_rates):.2f} knock200={_mean(knock_rates):.2f} "
+                    f"len50={_mean(ep_lens):.1f} ent50={_mean(entropies):.3f} "
+                    f"last_end={last_info}"
+                )
 
     if rollout:
         model.train()
@@ -1179,6 +1354,85 @@ def run_eval(
 
 
 # -----------------------------
+# Phi baseline eval
+# -----------------------------
+def run_phi_baseline(
+        grpc_target: str,
+        games: int,
+        ppo_cfg: PPOConfig,
+        opponent_name: str,
+        *,
+        p0_policy_name: str,
+        include_private: bool = False,
+) -> None:
+    client = GinClient(grpc_target)
+
+    opp_name = opponent_name.lower()
+    if opp_name == "dumb":
+        opp_fn = opponent_policy_dumb
+        opp_name = "dumb"
+    elif opp_name in ("heur", "heuristic"):
+        opp_fn = pick_action_heuristic
+        opp_name = "heur"
+    else:
+        raise ValueError("eval_opponent must be 'dumb' or 'heur'")
+
+    p0_name = p0_policy_name.lower()
+    if p0_name == "dumb":
+        p0_fn = opponent_policy_dumb
+        p0_name = "dumb"
+    elif p0_name in ("heur", "heuristic"):
+        p0_fn = pick_action_heuristic
+        p0_name = "heur"
+    else:
+        raise ValueError("p0_policy_name must be 'dumb' or 'heur'")
+
+    phi_means: List[float] = []
+    phi_steps: List[int] = []
+
+    for i in range(games):
+        seed = ppo_cfg.seed + 2_000_000 + i
+        session_id, obs, legal = client.reset(seed=seed, include_private=include_private)
+
+        done = False
+        phi_sum = 0.0
+        p0_turns = 0
+
+        while not done:
+            to_act_before = int(obs.to_act)
+            if to_act_before == 0:
+                hand_mask = _hand_mask_from_obs(obs)
+                stats = evaluate_structure(hand_mask)
+                phi_sum += stats.phi
+                p0_turns += 1
+
+                chosen_action = p0_fn(obs, legal)
+                next_obs, _, done, _, next_legal = client.step(
+                    session_id=session_id,
+                    action=chosen_action,
+                    include_private=include_private,
+                )
+                obs, legal = next_obs, next_legal
+            else:
+                opp_action = opp_fn(obs, legal)
+                next_obs, _, done, _, next_legal = client.step(
+                    session_id=session_id,
+                    action=opp_action,
+                    include_private=include_private,
+                )
+                obs, legal = next_obs, next_legal
+
+        phi_means.append(phi_sum / max(p0_turns, 1))
+        phi_steps.append(p0_turns)
+
+    print(
+        f"[phi baseline] p0={p0_name} vs={opp_name} games={games} "
+        f"phi_mean={float(np.mean(phi_means)):.3f} phi_std={float(np.std(phi_means)):.3f} "
+        f"p0_steps_mean={float(np.mean(phi_steps)):.1f}"
+    )
+
+
+# -----------------------------
 # Main
 # -----------------------------
 def main() -> None:
@@ -1190,6 +1444,7 @@ def main() -> None:
 
     parser.add_argument("--device", type=str, default="cpu")
     parser.add_argument("--include_private", action="store_true", help="If set, server includes both hands (NOT fair).")
+    parser.add_argument("--no_phi_private", action="store_true", help="Do not request private hands for Phi shaping.")
     parser.add_argument("--no_tensorboard", action="store_true", help="Disable TensorBoard logging.")
 
     # checkpoint/output controls (training)
@@ -1219,6 +1474,7 @@ def main() -> None:
     parser.add_argument("--eval", action="store_true", help="Run evaluation instead of training.")
     parser.add_argument("--eval_games", type=int, default=200)
     parser.add_argument("--eval_opponent", type=str, default="heur", help="dumb|heur")
+    parser.add_argument("--phi_baseline_games", type=int, default=0, help="Run phi baselines for dumb/heur P0.")
     parser.add_argument(
         "--checkpoint",
         type=str,
@@ -1249,6 +1505,23 @@ def main() -> None:
             opponent_name=args.eval_opponent,
             include_private=args.include_private,
         )
+        if int(args.phi_baseline_games) > 0:
+            run_phi_baseline(
+                grpc_target=args.grpc_target,
+                games=int(args.phi_baseline_games),
+                ppo_cfg=ppo_cfg,
+                opponent_name=args.eval_opponent,
+                p0_policy_name="dumb",
+                include_private=args.include_private,
+            )
+            run_phi_baseline(
+                grpc_target=args.grpc_target,
+                games=int(args.phi_baseline_games),
+                ppo_cfg=ppo_cfg,
+                opponent_name=args.eval_opponent,
+                p0_policy_name="heur",
+                include_private=args.include_private,
+            )
         return
 
     run_training(
@@ -1263,6 +1536,7 @@ def main() -> None:
         save_episode_checkpoints=bool(args.save_episode_checkpoints),
         include_private=args.include_private,
         enable_tensorboard=not bool(args.no_tensorboard),
+        phi_use_private=not bool(args.no_phi_private),
     )
 
 
