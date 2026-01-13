@@ -363,6 +363,12 @@ class RewardConfig:
     # Safety: clip terminal reward
     terminal_clip_abs: float = 30.0
 
+    # Dense shaping (keep meaningful vs terminal rewards)
+    meld_shaping_k: float = 0.2
+    meld_shaping_clip: float = 1.0
+    deadwood_shaping_k: float = 0.02
+    deadwood_shaping_clip: float = 0.5
+
 
 def p0_reward_from_step(
         reward_cfg: RewardConfig,
@@ -651,6 +657,18 @@ def _avg_last(xs) -> float:
     return float(np.mean(xs)) if xs else 0.0
 
 
+def _mean(xs) -> float:
+    return float(np.mean(xs)) if xs else 0.0
+
+
+def _trend_delta(xs: deque, window: int) -> float:
+    if len(xs) < window * 2:
+        return 0.0
+    recent = list(xs)[-window:]
+    prev = list(xs)[-2 * window:-window]
+    return float(np.mean(recent) - np.mean(prev))
+
+
 def _ensure_dir(path: str) -> None:
     os.makedirs(path, exist_ok=True)
 
@@ -720,6 +738,7 @@ def run_training(
         experiment_name: str,
         save_episode_checkpoints: bool = False,
         include_private: bool = False,
+        enable_tensorboard: bool = True,
 ) -> None:
     """Train for `episodes_to_run` more episodes.
 
@@ -734,6 +753,14 @@ def run_training(
 
     ckpt_latest = os.path.join(exp_dir, f"{experiment_name}_latest.pt")
     ckpt_best = os.path.join(exp_dir, f"{experiment_name}_best.pt")
+    tb_writer = None
+    if enable_tensorboard:
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+            tb_writer = SummaryWriter(log_dir=os.path.join(exp_dir, "tb"))
+        except Exception:
+            tb_writer = None
+            print("[warn] TensorBoard not available; continuing without TB logs.")
 
     torch.manual_seed(ppo_cfg.seed)
     np.random.seed(ppo_cfg.seed)
@@ -758,9 +785,18 @@ def run_training(
     ret_all = deque(maxlen=50)
     ret_dumb = deque(maxlen=50)
     ret_heur = deque(maxlen=50)
+    ret_meld = deque(maxlen=50)
+    ret_dw = deque(maxlen=50)
+    ret_terminal = deque(maxlen=50)
+    ep_lens = deque(maxlen=50)
+    win_rates = deque(maxlen=200)
+    gin_rates = deque(maxlen=200)
+    knock_rates = deque(maxlen=200)
+    stock_rates = deque(maxlen=200)
+    entropies = deque(maxlen=50)
 
     # ---- curriculum knobs ----
-    P_GIN_ONLY = 0.50  # set to 0.10 when ready
+    P_GIN_ONLY = 0.0  # set >0 to re-enable gin-only curriculum
 
     def p_dumb_for_episode(t: int) -> float:
         return max(0.1, 0.5 - (0.4 * (t / 50000.0)))
@@ -770,7 +806,7 @@ def run_training(
             legal: List[pb.Action],
             *,
             gin_only_episode: bool,
-    ) -> Tuple[int, float, float, np.ndarray]:
+    ) -> Tuple[int, float, float, float, np.ndarray]:
         model.eval()
         with torch.no_grad():
             obs_t = torch.tensor(obs_vec, dtype=torch.float32, device=ppo_cfg.device).unsqueeze(0)
@@ -783,9 +819,11 @@ def run_training(
             dist = masked_categorical(logits, mask_t)
             act = dist.sample()
             logp = dist.log_prob(act)
-            return int(act.item()), float(logp.item()), float(value.item()), mask_np
+            entropy = dist.entropy().mean()
+            return int(act.item()), float(logp.item()), float(value.item()), float(entropy.item()), mask_np
 
     best_metric = -float("inf")
+    update_counter = 0
 
     while episode_counter < target_episode:
         episode_seed = ppo_cfg.seed + episode_counter + 1
@@ -807,15 +845,29 @@ def run_training(
 
         last_p0_transition_index: Optional[int] = None
         ep_return_p0 = 0.0
+        ep_meld = 0.0
+        ep_dw = 0.0
+        ep_terminal = 0.0
+        ep_entropy_sum = 0.0
+        ep_entropy_count = 0
+        ep_steps = 0
+        p0_steps = 0
         last_info = ""
+        terminal_reward_raw = 0.0
+        terminal_actor = 0
 
         done = False
         while not done:
             to_act_before = int(obs.to_act)
+            ep_steps += 1
 
             if to_act_before == 0:
                 obs_vec = encode_obs_p0(obs)
-                act_idx, logp, value, mask_np = sample_action(obs_vec, legal, gin_only_episode=gin_only_episode)
+                act_idx, logp, value, entropy, mask_np = sample_action(
+                    obs_vec,
+                    legal,
+                    gin_only_episode=gin_only_episode,
+                )
                 chosen_action = index_to_action(act_idx)
 
                 next_obs, reward_raw, done, info, next_legal = client.step(
@@ -824,6 +876,11 @@ def run_training(
                     include_private=include_private,
                 )
                 last_info = info
+                terminal_reward_raw = reward_raw
+                terminal_actor = to_act_before
+                ep_entropy_sum += entropy
+                ep_entropy_count += 1
+                p0_steps += 1
 
                 # Dense shaping (P0 turn):
                 # - Always: melded_count delta (encourages gin structure)
@@ -834,16 +891,14 @@ def run_training(
                 dw_min_before, melded_before = evaluate_hand_min_deadwood_and_melded_count(hand_mask_before)
                 dw_min_after, melded_after = evaluate_hand_min_deadwood_and_melded_count(hand_mask_after)
 
-                # Keep dense shaping smaller than terminal rewards.
-                meld_k = 0.05
-                meld_shape = meld_k * float(melded_after - melded_before)
-                meld_shape = float(np.clip(meld_shape, -0.5, 0.5))
+                # Keep dense shaping meaningful but below terminal rewards.
+                meld_shape = reward_cfg.meld_shaping_k * float(melded_after - melded_before)
+                meld_shape = float(np.clip(meld_shape, -reward_cfg.meld_shaping_clip, reward_cfg.meld_shaping_clip))
 
                 dw_shape = 0.0
                 if not gin_only_episode:
-                    dw_k = 0.05
-                    dw_shape = dw_k * float(dw_min_before - dw_min_after)
-                    dw_shape = float(np.clip(dw_shape, -0.5, 0.5))
+                    dw_shape = reward_cfg.deadwood_shaping_k * float(dw_min_before - dw_min_after)
+                    dw_shape = float(np.clip(dw_shape, -reward_cfg.deadwood_shaping_clip, reward_cfg.deadwood_shaping_clip))
 
                 terminal_component = 0.0
                 if done:
@@ -856,6 +911,9 @@ def run_training(
 
                 reward_p0 = meld_shape + dw_shape + terminal_component
                 ep_return_p0 += reward_p0
+                ep_meld += meld_shape
+                ep_dw += dw_shape
+                ep_terminal += terminal_component
 
                 rollout.append(
                     Transition(
@@ -891,6 +949,9 @@ def run_training(
                     rollout[last_p0_transition_index].reward += reward_p0
                     rollout[last_p0_transition_index].done = True
                     ep_return_p0 += reward_p0
+                    ep_terminal += reward_p0
+                    terminal_reward_raw = reward_raw
+                    terminal_actor = to_act_before
 
                 obs, legal = next_obs, next_legal
 
@@ -914,18 +975,23 @@ def run_training(
                     best_metric = metric
                     _save_checkpoint(ckpt_best, model, optimizer, episode_counter)
 
+                update_counter += 1
+                ret_trend = _trend_delta(ret_all, 25)
+                win_rate = _mean(win_rates)
                 print(
-                    f"[update] episode={episode_counter} target={target_episode} "
-                    f"avg_all_last50={_avg_last(ret_all):.2f} "
-                    f"avg_dumb_last50={_avg_last(ret_dumb):.2f} "
-                    f"avg_heur_last50={_avg_last(ret_heur):.2f} "
-                    f"policy_loss={stats['policy_loss']:.3f} "
-                    f"value_loss={stats['value_loss']:.3f} "
-                    f"entropy={stats['entropy']:.3f} "
-                    f"kl={stats['approx_kl']:.4f} "
-                    f"gin_only_ep={int(gin_only_episode)} "
-                    f"best_metric={best_metric:.2f}"
+                    f"[update] u={update_counter} ep={episode_counter}/{target_episode} "
+                    f"ret50={_avg_last(ret_all):.2f} trend50={ret_trend:+.2f} "
+                    f"win200={win_rate:.2f} gin200={_mean(gin_rates):.2f} knock200={_mean(knock_rates):.2f} "
+                    f"len50={_mean(ep_lens):.1f} "
+                    f"ploss={stats['policy_loss']:.3f} vloss={stats['value_loss']:.3f} "
+                    f"ent={stats['entropy']:.3f} kl={stats['approx_kl']:.4f} "
+                    f"best={best_metric:.2f}"
                 )
+                if tb_writer is not None:
+                    tb_writer.add_scalar("train/policy_loss", stats["policy_loss"], update_counter)
+                    tb_writer.add_scalar("train/value_loss", stats["value_loss"], update_counter)
+                    tb_writer.add_scalar("train/entropy", stats["entropy"], update_counter)
+                    tb_writer.add_scalar("train/approx_kl", stats["approx_kl"], update_counter)
 
                 if save_episode_checkpoints:
                     _save_checkpoint(
@@ -941,16 +1007,51 @@ def run_training(
             ret_dumb.append(ep_return_p0)
         else:
             ret_heur.append(ep_return_p0)
+        ret_meld.append(ep_meld)
+        ret_dw.append(ep_dw)
+        ret_terminal.append(ep_terminal)
+        ep_lens.append(ep_steps)
+        entropies.append(ep_entropy_sum / max(ep_entropy_count, 1))
+
+        base_terminal = p0_reward_from_step(reward_cfg, terminal_reward_raw, terminal_actor)
+        won = 1.0 if base_terminal > 0 else 0.0
+        lost = 1.0 if base_terminal < 0 else 0.0
+        win_rates.append(won)
+        term_type = _infer_terminal_type_from_info(last_info)
+        gin_rates.append(1.0 if term_type == "gin" else 0.0)
+        knock_rates.append(1.0 if term_type == "knock" else 0.0)
+        stock_rates.append(1.0 if "stock" in (last_info or "").lower() else 0.0)
+
+        if tb_writer is not None:
+            tb_writer.add_scalar("episode/return_total", ep_return_p0, episode_counter)
+            tb_writer.add_scalar("episode/return_meld", ep_meld, episode_counter)
+            tb_writer.add_scalar("episode/return_deadwood", ep_dw, episode_counter)
+            tb_writer.add_scalar("episode/return_terminal", ep_terminal, episode_counter)
+            tb_writer.add_scalar("episode/length", ep_steps, episode_counter)
+            tb_writer.add_scalar("episode/p0_steps", p0_steps, episode_counter)
+            tb_writer.add_scalar("episode/avg_entropy", entropies[-1], episode_counter)
+            tb_writer.add_scalar("episode/win", won, episode_counter)
+            tb_writer.add_scalar("episode/loss", lost, episode_counter)
+            tb_writer.add_scalar("episode/gin", gin_rates[-1], episode_counter)
+            tb_writer.add_scalar("episode/knock", knock_rates[-1], episode_counter)
+            tb_writer.add_scalar("episode/stock_empty", stock_rates[-1], episode_counter)
+            tb_writer.add_scalar("episode/opponent_dumb", 1.0 if episode_opponent == "dumb" else 0.0, episode_counter)
+            tb_writer.add_scalar("rolling/return50", _avg_last(ret_all), episode_counter)
+            tb_writer.add_scalar("rolling/win200", _mean(win_rates), episode_counter)
+            tb_writer.add_scalar("rolling/gin200", _mean(gin_rates), episode_counter)
+            tb_writer.add_scalar("rolling/knock200", _mean(knock_rates), episode_counter)
+            tb_writer.add_scalar("rolling/len50", _mean(ep_lens), episode_counter)
+            tb_writer.add_scalar("rolling/entropy50", _mean(entropies), episode_counter)
 
         episode_counter += 1
 
         if episode_counter % 50 == 0:
             print(
                 f"[episode] {episode_counter}/{target_episode} "
-                f"avg_all_last50={_avg_last(ret_all):.2f} "
-                f"avg_dumb_last50={_avg_last(ret_dumb):.2f} "
-                f"avg_heur_last50={_avg_last(ret_heur):.2f} "
-                f"last_info={last_info}"
+                f"ret50={_avg_last(ret_all):.2f} meld50={_mean(ret_meld):.2f} dw50={_mean(ret_dw):.2f} term50={_mean(ret_terminal):.2f} "
+                f"win200={_mean(win_rates):.2f} gin200={_mean(gin_rates):.2f} knock200={_mean(knock_rates):.2f} "
+                f"len50={_mean(ep_lens):.1f} ent50={_mean(entropies):.3f} "
+                f"last_end={last_info}"
             )
 
     if rollout:
@@ -965,6 +1066,8 @@ def run_training(
             _save_checkpoint(ckpt_best, model, optimizer, episode_counter)
 
         print(f"[final update] {stats} best_metric={best_metric:.2f}")
+    if tb_writer is not None:
+        tb_writer.close()
 
 
 # -----------------------------
@@ -1087,6 +1190,7 @@ def main() -> None:
 
     parser.add_argument("--device", type=str, default="cpu")
     parser.add_argument("--include_private", action="store_true", help="If set, server includes both hands (NOT fair).")
+    parser.add_argument("--no_tensorboard", action="store_true", help="Disable TensorBoard logging.")
 
     # checkpoint/output controls (training)
     parser.add_argument("--init_checkpoint", type=str, default=None, help="Optional checkpoint file to start training from.")
@@ -1158,6 +1262,7 @@ def main() -> None:
         experiment_name=args.experiment_name,
         save_episode_checkpoints=bool(args.save_episode_checkpoints),
         include_private=args.include_private,
+        enable_tensorboard=not bool(args.no_tensorboard),
     )
 
 
