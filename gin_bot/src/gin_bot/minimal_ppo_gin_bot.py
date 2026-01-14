@@ -196,10 +196,11 @@ def _mask_from_obs_field(values) -> np.ndarray:
     return mask
 
 
-def encode_obs_p0(obs: pb.Observation) -> np.ndarray:
-    """Encode an observation for P0."""
+def encode_obs_for_actor(obs: pb.Observation) -> np.ndarray:
+    """Encode an observation for the player to act."""
+    hand_ids = list(obs.hand_p0) if int(obs.to_act) == 0 else list(obs.hand_p1)
     hand = np.zeros(N_CARDS, dtype=np.float32)
-    for cid in list(obs.hand_p0):
+    for cid in hand_ids:
         if 0 <= int(cid) < N_CARDS:
             hand[int(cid)] = 1.0
 
@@ -222,7 +223,8 @@ def encode_obs_p0(obs: pb.Observation) -> np.ndarray:
         dtype=np.float32,
     )
 
-    deadwood = np.array([float(obs.deadwood_p0) / 100.0], dtype=np.float32)
+    deadwood_val = float(obs.deadwood_p0) if int(obs.to_act) == 0 else float(obs.deadwood_p1)
+    deadwood = np.array([deadwood_val / 100.0], dtype=np.float32)
     return np.concatenate(
         [hand, discard_top, discard_pile, opp_discards, opp_pickups, scalars, deadwood],
         axis=0,
@@ -900,6 +902,7 @@ def run_training(
         include_private: bool = False,
         enable_tensorboard: bool = True,
         phi_use_private: bool = True,
+        self_play_mix: float = 0.0,
 ) -> None:
     """Train for `episodes_to_run` more episodes.
 
@@ -939,6 +942,23 @@ def run_training(
         episode_counter = load_latest_model_allow_obs_expansion(init_checkpoint, model, optimizer, ppo_cfg.device)
     else:
         episode_counter = load_latest_model_allow_obs_expansion(ckpt_latest, model, optimizer, ppo_cfg.device)
+
+    best_self_play_model: Optional[ActorCritic] = None
+    self_play_source = ckpt_best if os.path.exists(ckpt_best) else (init_checkpoint or "")
+
+    def load_self_play_model(path: str) -> Optional[ActorCritic]:
+        if not path or not os.path.exists(path):
+            return None
+        try:
+            sp_model = ActorCritic(obs_dim=OBS_DIM, n_actions=N_ACTIONS).to(ppo_cfg.device)
+            ckpt = torch.load(path, map_location=ppo_cfg.device)
+            sp_model.load_state_dict(ckpt.get("model_state_dict", {}), strict=False)
+            return sp_model
+        except Exception:
+            return None
+
+    best_self_play_model = load_self_play_model(self_play_source)
+    self_play_refresh_every = 5000
 
     target_episode = episode_counter + int(episodes_to_run)
     run_start_episode = episode_counter
@@ -982,7 +1002,7 @@ def run_training(
     P_GIN_ONLY = 0.0  # set >0 to re-enable gin-only curriculum
 
     def p_dumb_for_episode(t: int) -> float:
-        return max(0.1, 0.5 - (0.4 * (t / 50000.0)))
+        return max(0.0, 0.5 - (0.5 * (t / 50000.0)))
 
     def sample_action(
             obs_vec: np.ndarray,
@@ -1005,6 +1025,24 @@ def run_training(
             entropy = dist.entropy().mean()
             return int(act.item()), float(logp.item()), float(value.item()), float(entropy.item()), mask_np
 
+    def greedy_action_from_model(
+            actor_model: ActorCritic,
+            obs_msg: pb.Observation,
+            legal_actions: List[pb.Action],
+    ) -> pb.Action:
+        obs_vec = encode_obs_for_actor(obs_msg)
+        obs_t = torch.tensor(obs_vec, dtype=torch.float32, device=ppo_cfg.device).unsqueeze(0)
+        actor_model.eval()
+        with torch.no_grad():
+            logits, _ = actor_model(obs_t)
+            logits = logits.squeeze(0)
+            mask_np = legal_mask_from_actions(legal_actions, gin_only_episode=False)
+            mask_t = torch.tensor(mask_np, dtype=torch.bool, device=ppo_cfg.device)
+            neg_inf = torch.finfo(logits.dtype).min
+            masked_logits = torch.where(mask_t, logits, torch.tensor(neg_inf, device=logits.device, dtype=logits.dtype))
+            idx = int(torch.argmax(masked_logits).item())
+        return index_to_action(idx)
+
     best_metric, best_episode, update_counter = _load_best_metric(best_metric_path)
     if best_metric is None:
         best_metric = -float("inf")
@@ -1022,11 +1060,26 @@ def run_training(
         p_dumb = p_dumb_for_episode(episode_counter)
         use_dumb = random.random() < p_dumb
         episode_opponent = "dumb" if use_dumb else "heur"
+        run_progress = episode_counter - run_start_episode
+        self_play_ramp = 50_000
+        mix_target = max(0.0, min(self_play_mix, 1.0))
+        mix_start = min(0.1, mix_target)
+        if self_play_ramp <= 0 or mix_target <= mix_start:
+            mix_now = mix_target
+        else:
+            ramp_frac = min(1.0, run_progress / self_play_ramp)
+            mix_now = mix_start + (mix_target - mix_start) * ramp_frac
+        use_self_play = random.random() < mix_now
+        if use_self_play:
+            episode_opponent = "self"
 
         # Gin-only curriculum flag (fixed per episode)
         gin_only_episode = random.random() < P_GIN_ONLY
 
         def episode_opponent_policy(o: pb.Observation, la: List[pb.Action]) -> pb.Action:
+            if use_self_play:
+                actor_model = best_self_play_model or model
+                return greedy_action_from_model(actor_model, o, la)
             la2 = _filter_legal_actions_for_opponent(la, gin_only_episode=gin_only_episode)
             if not la2:
                 la2 = list(la)
@@ -1058,7 +1111,7 @@ def run_training(
             ep_steps += 1
 
             if to_act_before == 0:
-                obs_vec = encode_obs_p0(obs)
+                obs_vec = encode_obs_for_actor(obs)
                 act_idx, logp, value, entropy, mask_np = sample_action(
                     obs_vec,
                     legal,
@@ -1203,7 +1256,7 @@ def run_training(
 
                 _save_checkpoint(ckpt_latest, model, optimizer, episode_counter)
 
-                metric = _mean_last(ret_all, 200)
+                metric = _mean_last(score_returns, 200) if reward_cfg.terminal_mode == "score" else _mean_last(ret_all, 200)
                 if metric > best_metric:
                     best_metric = metric
                     best_episode = episode_counter
@@ -1294,6 +1347,11 @@ def run_training(
             tb_writer.add_scalar("rolling/entropy200", _mean_last(entropies, 200), episode_counter)
 
         episode_counter += 1
+        if self_play_mix > 0 and self_play_refresh_every > 0:
+            if (episode_counter - run_start_episode) % self_play_refresh_every == 0:
+                refreshed = load_self_play_model(ckpt_best)
+                if refreshed is not None:
+                    best_self_play_model = refreshed
         run_elapsed = time.time() - run_start_time
         run_progress = episode_counter - run_start_episode
         eta_seconds = 0.0
@@ -1312,7 +1370,7 @@ def run_training(
                     f"shape50={_mean(ret_meld):.2f} pen50={_mean(ret_dw):.2f} term50={_mean(ret_terminal):.2f} "
                 f"win200={_mean(win_rates):.2f} gin_win200={_ratio(sum(p0_gin_win_rates), sum(p0_win_rates)):.2f} "
                 f"knock_win200={_ratio(sum(p0_knock_win_rates), sum(p0_win_rates)):.2f} "
-                    f"len50={_mean(ep_lens):.1f} ent50={_mean(entropies):.3f} "
+                f"len50={_mean(ep_lens):.1f} ent50={_mean(entropies):.3f} "
                 f"last_end={last_info}"
             )
             if tb_writer is not None:
@@ -1325,6 +1383,7 @@ def run_training(
                     0.0 if target_episode == 0 else (episode_counter / target_episode),
                     episode_counter,
                 )
+                tb_writer.add_scalar("run/self_play_mix", mix_now, episode_counter)
 
     if rollout:
         model.train()
@@ -1332,7 +1391,7 @@ def run_training(
         stats = ppo_update(model, optimizer, rollout, adv, rets, ppo_cfg)
         _save_checkpoint(ckpt_latest, model, optimizer, episode_counter)
 
-        metric = _mean_last(ret_all, 200)
+        metric = _mean_last(score_returns, 200) if reward_cfg.terminal_mode == "score" else _mean_last(ret_all, 200)
         if metric > best_metric:
             best_metric = metric
             best_episode = episode_counter
@@ -1415,7 +1474,7 @@ def run_eval(
             to_act_before = int(obs.to_act)
 
             if to_act_before == 0:
-                obs_vec = encode_obs_p0(obs)
+                obs_vec = encode_obs_for_actor(obs)
                 act_idx = greedy_action(model, obs_vec, legal, ppo_cfg.device)
                 chosen_action = index_to_action(act_idx)
 
@@ -1598,6 +1657,7 @@ def main() -> None:
     parser.add_argument("--include_private", action="store_true", help="If set, server includes both hands (NOT fair).")
     parser.add_argument("--no_phi_private", action="store_true", help="Do not request private hands for Phi shaping.")
     parser.add_argument("--no_tensorboard", action="store_true", help="Disable TensorBoard logging.")
+    parser.add_argument("--self_play_mix", type=float, default=0.0, help="Probability of self-play opponent per episode.")
 
     # checkpoint/output controls (training)
     parser.add_argument("--init_checkpoint", type=str, default=None, help="Optional checkpoint file to start training from.")
@@ -1695,6 +1755,7 @@ def main() -> None:
         include_private=args.include_private,
         enable_tensorboard=not bool(args.no_tensorboard),
         phi_use_private=not bool(args.no_phi_private),
+        self_play_mix=float(args.self_play_mix),
     )
 
 
