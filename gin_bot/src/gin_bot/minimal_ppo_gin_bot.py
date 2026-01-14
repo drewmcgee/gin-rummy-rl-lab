@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import os
 import random
+import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
@@ -293,10 +294,16 @@ def _precompute_meld_masks() -> List[int]:
 
 
 _MELD_MASKS: List[int] = _precompute_meld_masks()
+_MELD_CACHE: Dict[int, Tuple[int, int]] = {}
+_STRUCT_CACHE: Dict[int, StructureStats] = {}
+_CACHE_MAX = 200_000
 
 
 def evaluate_meld_structure(hand_mask: int) -> Tuple[int, int]:
     """Return (melded_count, num_melds) maximizing melded_count then num_melds."""
+    cached = _MELD_CACHE.get(hand_mask)
+    if cached is not None:
+        return cached
     memo: Dict[int, Tuple[int, int]] = {}
 
     def dp(mask: int) -> Tuple[int, int]:
@@ -322,7 +329,11 @@ def evaluate_meld_structure(hand_mask: int) -> Tuple[int, int]:
         memo[mask] = (best_melded, best_num_melds)
         return memo[mask]
 
-    return dp(hand_mask)
+    out = dp(hand_mask)
+    if len(_MELD_CACHE) >= _CACHE_MAX:
+        _MELD_CACHE.clear()
+    _MELD_CACHE[hand_mask] = out
+    return out
 
 
 @dataclass(frozen=True)
@@ -337,6 +348,9 @@ class StructureStats:
 
 
 def evaluate_structure(hand_mask: int) -> StructureStats:
+    cached = _STRUCT_CACHE.get(hand_mask)
+    if cached is not None:
+        return cached
     cards: List[int] = []
     m = hand_mask
     while m:
@@ -402,7 +416,7 @@ def evaluate_structure(hand_mask: int) -> StructureStats:
         + 0.4 * flex_cards
         - 0.4 * singleton_penalty
     )
-    return StructureStats(
+    out = StructureStats(
         melded_count=melded_count,
         num_melds=num_melds,
         pair_count=pair_count,
@@ -411,6 +425,10 @@ def evaluate_structure(hand_mask: int) -> StructureStats:
         singleton_penalty=singleton_penalty,
         phi=phi,
     )
+    if len(_STRUCT_CACHE) >= _CACHE_MAX:
+        _STRUCT_CACHE.clear()
+    _STRUCT_CACHE[hand_mask] = out
+    return out
 
 
 # -----------------------------
@@ -428,10 +446,10 @@ class RewardConfig:
     terminal_mode: str = "fixed"  # "fixed" | "score"
 
     # Fixed terminal reward magnitudes (terminal should dominate dense shaping)
-    fixed_win_knock: float = 10.0
-    fixed_win_gin: float = 20.0
-    fixed_loss_knock: float = -10.0
-    fixed_loss_gin: float = -20.0
+    fixed_win_knock: float = 5.0
+    fixed_win_gin: float = 30.0
+    fixed_loss_knock: float = -5.0
+    fixed_loss_gin: float = -30.0
 
     # Safety: clip terminal reward
     terminal_clip_abs: float = 30.0
@@ -439,6 +457,9 @@ class RewardConfig:
     # Potential-based shaping
     shaping_clip_abs: float = 1.0
     draw_stock_dominated_penalty: float = -0.5
+    shape_scale: float = 1.0
+    terminal_scale: float = 1.0
+    draw_penalty_scale: float = 1.0
 
 
 def p0_reward_from_step(
@@ -746,6 +767,18 @@ def _trend_delta(xs: deque, window: int) -> float:
     return float(np.mean(recent) - np.mean(prev))
 
 
+def _mean_last(xs: deque, window: int) -> float:
+    if not xs:
+        return 0.0
+    if len(xs) <= window:
+        return float(np.mean(xs))
+    return float(np.mean(list(xs)[-window:]))
+
+
+def _ratio(num: float, den: float) -> float:
+    return float(num / den) if den != 0 else 0.0
+
+
 def _is_action_type(a: pb.Action, action_type: int) -> bool:
     return int(a.type) == int(action_type)
 
@@ -768,6 +801,48 @@ def _save_checkpoint(path: str, model: ActorCritic, optimizer, episode: int) -> 
         },
         path,
     )
+
+
+def _load_best_metric(path: str) -> Tuple[Optional[float], Optional[int], Optional[int]]:
+    if not os.path.exists(path):
+        return None, None, None
+    try:
+        import json
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        val = data.get("best_metric")
+        best_ep = data.get("best_episode")
+        upd = data.get("update_counter")
+        best_metric = float(val) if val is not None else None
+        update_counter = int(upd) if upd is not None else None
+        best_episode = int(best_ep) if best_ep is not None else None
+        return best_metric, best_episode, update_counter
+    except Exception:
+        return None, None, None
+
+
+def _save_best_metric(path: str, metric: float, episode: int, update_counter: int) -> None:
+    import json
+    payload = {
+        "best_metric": float(metric),
+        "best_episode": int(episode),
+        "update_counter": int(update_counter),
+    }
+    _ensure_dir(os.path.dirname(path) or ".")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, sort_keys=True)
+
+
+def _save_training_metrics(path: str, best_metric: float, best_episode: int, update_counter: int) -> None:
+    import json
+    payload = {
+        "best_metric": float(best_metric),
+        "best_episode": int(best_episode),
+        "update_counter": int(update_counter),
+    }
+    _ensure_dir(os.path.dirname(path) or ".")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, sort_keys=True)
 
 
 def load_latest_model_allow_obs_expansion(path: str, model: ActorCritic, optimizer, device: str) -> int:
@@ -839,6 +914,7 @@ def run_training(
 
     ckpt_latest = os.path.join(exp_dir, f"{experiment_name}_latest.pt")
     ckpt_best = os.path.join(exp_dir, f"{experiment_name}_best.pt")
+    best_metric_path = os.path.join(exp_dir, f"{experiment_name}_best_state.json")
     tb_writer = None
     if enable_tensorboard:
         try:
@@ -865,6 +941,8 @@ def run_training(
         episode_counter = load_latest_model_allow_obs_expansion(ckpt_latest, model, optimizer, ppo_cfg.device)
 
     target_episode = episode_counter + int(episodes_to_run)
+    run_start_episode = episode_counter
+    run_start_time = time.time()
 
     rollout: List[Transition] = []
 
@@ -877,8 +955,9 @@ def run_training(
     ret_terminal = deque(maxlen=50)
     ep_lens = deque(maxlen=50)
     win_rates = deque(maxlen=200)
-    gin_rates = deque(maxlen=200)
-    knock_rates = deque(maxlen=200)
+    p0_win_rates = deque(maxlen=200)
+    p0_gin_win_rates = deque(maxlen=200)
+    p0_knock_win_rates = deque(maxlen=200)
     stock_rates = deque(maxlen=200)
     entropies = deque(maxlen=50)
     phi_avg = deque(maxlen=50)
@@ -888,6 +967,8 @@ def run_training(
     phi_run2 = deque(maxlen=50)
     phi_flex = deque(maxlen=50)
     phi_singleton = deque(maxlen=50)
+    phi_avg_long = deque(maxlen=500)
+    score_returns = deque(maxlen=500)
     phi_ema = None
     phi_melded_ema = None
     phi_num_melds_ema = None
@@ -924,8 +1005,14 @@ def run_training(
             entropy = dist.entropy().mean()
             return int(act.item()), float(logp.item()), float(value.item()), float(entropy.item()), mask_np
 
-    best_metric = -float("inf")
-    update_counter = 0
+    best_metric, best_episode, update_counter = _load_best_metric(best_metric_path)
+    if best_metric is None:
+        best_metric = -float("inf")
+    if best_episode is None:
+        best_episode = 0
+    if update_counter is None:
+        update_counter = 0
+    update_counter = int(update_counter)
 
     while episode_counter < target_episode:
         episode_seed = ppo_cfg.seed + episode_counter + 1
@@ -1042,11 +1129,15 @@ def run_training(
                         info=info,
                     )
 
-                reward_p0 = shape_reward + draw_penalty + terminal_component
+                reward_p0 = (
+                    (reward_cfg.shape_scale * shape_reward)
+                    + (reward_cfg.draw_penalty_scale * draw_penalty)
+                    + (reward_cfg.terminal_scale * terminal_component)
+                )
                 ep_return_p0 += reward_p0
-                ep_meld += shape_reward
-                ep_dw += draw_penalty
-                ep_terminal += terminal_component
+                ep_meld += reward_cfg.shape_scale * shape_reward
+                ep_dw += reward_cfg.draw_penalty_scale * draw_penalty
+                ep_terminal += reward_cfg.terminal_scale * terminal_component
 
                 rollout.append(
                     Transition(
@@ -1079,10 +1170,11 @@ def run_training(
                         actor_to_act_before_step=to_act_before,
                         info=info,
                     )
-                    rollout[last_p0_transition_index].reward += reward_p0
+                    scaled_terminal = reward_cfg.terminal_scale * reward_p0
+                    rollout[last_p0_transition_index].reward += scaled_terminal
                     rollout[last_p0_transition_index].done = True
-                    ep_return_p0 += reward_p0
-                    ep_terminal += reward_p0
+                    ep_return_p0 += scaled_terminal
+                    ep_terminal += scaled_terminal
                     terminal_reward_raw = reward_raw
                     terminal_actor = to_act_before
 
@@ -1111,10 +1203,13 @@ def run_training(
 
                 _save_checkpoint(ckpt_latest, model, optimizer, episode_counter)
 
-                metric = _avg_last(ret_all)
+                metric = _mean_last(ret_all, 200)
                 if metric > best_metric:
                     best_metric = metric
+                    best_episode = episode_counter
                     _save_checkpoint(ckpt_best, model, optimizer, episode_counter)
+                    _save_best_metric(best_metric_path, best_metric, episode_counter, update_counter)
+                _save_training_metrics(best_metric_path, best_metric, best_episode, update_counter)
 
                 update_counter += 1
                 ret_trend = _trend_delta(ret_all, 25)
@@ -1122,8 +1217,10 @@ def run_training(
                 print(
                     f"[update] u={update_counter} ep={episode_counter}/{target_episode} "
                     f"ret50={_avg_last(ret_all):.2f} trend50={ret_trend:+.2f} "
-                    f"win200={win_rate:.2f} gin200={_mean(gin_rates):.2f} knock200={_mean(knock_rates):.2f} "
-                    f"len50={_mean(ep_lens):.1f} phi50={_mean(phi_avg):.2f} phi_trend={_trend_delta(phi_avg, 25):+.2f} "
+                    f"win200={win_rate:.2f} gin_win200={_ratio(sum(p0_gin_win_rates), sum(p0_win_rates)):.2f} "
+                    f"knock_win200={_ratio(sum(p0_knock_win_rates), sum(p0_win_rates)):.2f} "
+                    f"len50={_mean(ep_lens):.1f} phi50={_mean(phi_avg):.2f} phi200={_mean_last(phi_avg_long, 200):.2f} "
+                    f"phi_trend={_trend_delta(phi_avg, 25):+.2f} "
                     f"ploss={stats['policy_loss']:.3f} vloss={stats['value_loss']:.3f} "
                     f"ent={stats['entropy']:.3f} kl={stats['approx_kl']:.4f} "
                     f"best={best_metric:.2f}"
@@ -1160,6 +1257,7 @@ def run_training(
         phi_run2.append(ep_run2_sum / max(p0_steps, 1))
         phi_flex.append(ep_flex_sum / max(p0_steps, 1))
         phi_singleton.append(ep_singleton_sum / max(p0_steps, 1))
+        phi_avg_long.append(phi_avg[-1])
         phi_ema = _ema_update(phi_ema, phi_avg[-1], phi_ema_alpha)
         phi_melded_ema = _ema_update(phi_melded_ema, phi_melded[-1], phi_ema_alpha)
         phi_num_melds_ema = _ema_update(phi_num_melds_ema, phi_num_melds[-1], phi_ema_alpha)
@@ -1169,64 +1267,63 @@ def run_training(
         phi_singleton_ema = _ema_update(phi_singleton_ema, phi_singleton[-1], phi_ema_alpha)
 
         base_terminal = p0_reward_from_step(reward_cfg, terminal_reward_raw, terminal_actor)
+        score_returns.append(base_terminal)
         won = 1.0 if base_terminal > 0 else 0.0
         lost = 1.0 if base_terminal < 0 else 0.0
         win_rates.append(won)
+        p0_win_rates.append(won)
         term_type = _infer_terminal_type_from_info(last_info)
-        gin_rates.append(1.0 if term_type == "gin" else 0.0)
-        knock_rates.append(1.0 if term_type == "knock" else 0.0)
+        p0_gin_win_rates.append(1.0 if (won == 1.0 and term_type == "gin") else 0.0)
+        p0_knock_win_rates.append(1.0 if (won == 1.0 and term_type == "knock") else 0.0)
         stock_rates.append(1.0 if "stock" in (last_info or "").lower() else 0.0)
 
         if tb_writer is not None:
-            tb_writer.add_scalar("episode/return_total", ep_return_p0, episode_counter)
-            tb_writer.add_scalar("episode/return_shape", ep_meld, episode_counter)
-            tb_writer.add_scalar("episode/return_draw_penalty", ep_dw, episode_counter)
-            tb_writer.add_scalar("episode/return_terminal", ep_terminal, episode_counter)
-            tb_writer.add_scalar("episode/length", ep_steps, episode_counter)
-            tb_writer.add_scalar("episode/p0_steps", p0_steps, episode_counter)
-            tb_writer.add_scalar("episode/avg_entropy", entropies[-1], episode_counter)
-            tb_writer.add_scalar("episode/phi_avg", phi_avg[-1], episode_counter)
-            tb_writer.add_scalar("episode/phi_melded", phi_melded[-1], episode_counter)
-            tb_writer.add_scalar("episode/phi_num_melds", phi_num_melds[-1], episode_counter)
-            tb_writer.add_scalar("episode/phi_pairs", phi_pairs[-1], episode_counter)
-            tb_writer.add_scalar("episode/phi_run2", phi_run2[-1], episode_counter)
-            tb_writer.add_scalar("episode/phi_flex", phi_flex[-1], episode_counter)
-            tb_writer.add_scalar("episode/phi_singleton", phi_singleton[-1], episode_counter)
-            tb_writer.add_scalar("episode/phi_avg_ema", phi_ema, episode_counter)
-            tb_writer.add_scalar("episode/phi_melded_ema", phi_melded_ema, episode_counter)
-            tb_writer.add_scalar("episode/phi_num_melds_ema", phi_num_melds_ema, episode_counter)
-            tb_writer.add_scalar("episode/phi_pairs_ema", phi_pairs_ema, episode_counter)
-            tb_writer.add_scalar("episode/phi_run2_ema", phi_run2_ema, episode_counter)
-            tb_writer.add_scalar("episode/phi_flex_ema", phi_flex_ema, episode_counter)
-            tb_writer.add_scalar("episode/phi_singleton_ema", phi_singleton_ema, episode_counter)
-            tb_writer.add_scalar("episode/win", won, episode_counter)
-            tb_writer.add_scalar("episode/loss", lost, episode_counter)
-            tb_writer.add_scalar("episode/gin", gin_rates[-1], episode_counter)
-            tb_writer.add_scalar("episode/knock", knock_rates[-1], episode_counter)
-            tb_writer.add_scalar("episode/stock_empty", stock_rates[-1], episode_counter)
-            tb_writer.add_scalar("episode/opponent_dumb", 1.0 if episode_opponent == "dumb" else 0.0, episode_counter)
             tb_writer.add_scalar("rolling/return50", _avg_last(ret_all), episode_counter)
+            tb_writer.add_scalar("rolling/return200", _mean_last(ret_all, 200), episode_counter)
+            tb_writer.add_scalar("rolling/return500", _mean_last(ret_all, 500), episode_counter)
+            tb_writer.add_scalar("rolling/score200", _mean_last(score_returns, 200), episode_counter)
+            tb_writer.add_scalar("rolling/score500", _mean_last(score_returns, 500), episode_counter)
             tb_writer.add_scalar("rolling/phi50", _mean(phi_avg), episode_counter)
+            tb_writer.add_scalar("rolling/phi200", _mean_last(phi_avg_long, 200), episode_counter)
+            tb_writer.add_scalar("rolling/phi500", _mean_last(phi_avg_long, 500), episode_counter)
             tb_writer.add_scalar("rolling/win200", _mean(win_rates), episode_counter)
-            tb_writer.add_scalar("rolling/gin200", _mean(gin_rates), episode_counter)
-            tb_writer.add_scalar("rolling/knock200", _mean(knock_rates), episode_counter)
+            tb_writer.add_scalar("rolling/p0_gin_win200", _ratio(sum(p0_gin_win_rates), sum(p0_win_rates)), episode_counter)
+            tb_writer.add_scalar("rolling/p0_knock_win200", _ratio(sum(p0_knock_win_rates), sum(p0_win_rates)), episode_counter)
             tb_writer.add_scalar("rolling/len50", _mean(ep_lens), episode_counter)
             tb_writer.add_scalar("rolling/entropy50", _mean(entropies), episode_counter)
+            tb_writer.add_scalar("rolling/entropy200", _mean_last(entropies, 200), episode_counter)
 
         episode_counter += 1
+        run_elapsed = time.time() - run_start_time
+        run_progress = episode_counter - run_start_episode
+        eta_seconds = 0.0
+        if run_progress > 0:
+            eta_seconds = (run_elapsed / run_progress) * (target_episode - episode_counter)
 
         if episode_counter % 50 == 0:
-                print(
-                    f"[episode] {episode_counter}/{target_episode} "
-                    f"ret50={_avg_last(ret_all):.2f} phi50={_mean(phi_avg):.2f} "
-                    f"m50={_mean(phi_melded):.2f} n50={_mean(phi_num_melds):.2f} "
-                    f"p50={_mean(phi_pairs):.2f} r50={_mean(phi_run2):.2f} "
-                    f"f50={_mean(phi_flex):.2f} s50={_mean(phi_singleton):.2f} "
-                    f"phi_ema={phi_ema:.2f} "
+            print(
+                f"[episode] {episode_counter}/{target_episode} "
+                f"ret50={_avg_last(ret_all):.2f} phi50={_mean(phi_avg):.2f} "
+                f"phi200={_mean_last(phi_avg_long, 200):.2f} phi500={_mean_last(phi_avg_long, 500):.2f} "
+                f"m50={_mean(phi_melded):.2f} n50={_mean(phi_num_melds):.2f} "
+                f"p50={_mean(phi_pairs):.2f} r50={_mean(phi_run2):.2f} "
+                f"f50={_mean(phi_flex):.2f} s50={_mean(phi_singleton):.2f} "
+                f"phi_ema={phi_ema:.2f} "
                     f"shape50={_mean(ret_meld):.2f} pen50={_mean(ret_dw):.2f} term50={_mean(ret_terminal):.2f} "
-                    f"win200={_mean(win_rates):.2f} gin200={_mean(gin_rates):.2f} knock200={_mean(knock_rates):.2f} "
+                f"win200={_mean(win_rates):.2f} gin_win200={_ratio(sum(p0_gin_win_rates), sum(p0_win_rates)):.2f} "
+                f"knock_win200={_ratio(sum(p0_knock_win_rates), sum(p0_win_rates)):.2f} "
                     f"len50={_mean(ep_lens):.1f} ent50={_mean(entropies):.3f} "
-                    f"last_end={last_info}"
+                f"last_end={last_info}"
+            )
+            if tb_writer is not None:
+                tb_writer.add_scalar("run/episode", episode_counter, episode_counter)
+                tb_writer.add_scalar("run/target_episode", target_episode, episode_counter)
+                tb_writer.add_scalar("run/elapsed_seconds", run_elapsed, episode_counter)
+                tb_writer.add_scalar("run/eta_seconds", eta_seconds, episode_counter)
+                tb_writer.add_scalar(
+                    "run/progress_frac",
+                    0.0 if target_episode == 0 else (episode_counter / target_episode),
+                    episode_counter,
                 )
 
     if rollout:
@@ -1235,10 +1332,12 @@ def run_training(
         stats = ppo_update(model, optimizer, rollout, adv, rets, ppo_cfg)
         _save_checkpoint(ckpt_latest, model, optimizer, episode_counter)
 
-        metric = _avg_last(ret_all)
+        metric = _mean_last(ret_all, 200)
         if metric > best_metric:
             best_metric = metric
+            best_episode = episode_counter
             _save_checkpoint(ckpt_best, model, optimizer, episode_counter)
+            _save_best_metric(best_metric_path, best_metric, episode_counter, update_counter)
 
         print(f"[final update] {stats} best_metric={best_metric:.2f}")
     if tb_writer is not None:
@@ -1294,6 +1393,15 @@ def run_eval(
 
     scores: List[float] = []
     endings: Dict[str, int] = {}
+    p0_wins = 0
+    p1_wins = 0
+    ties = 0
+    gin_p0 = 0
+    knock_p0 = 0
+    gin_p1 = 0
+    knock_p1 = 0
+    stock_empty = 0
+    unknown_end = 0
 
     for i in range(games):
         seed = ppo_cfg.seed + 1_000_000 + i
@@ -1318,11 +1426,10 @@ def run_eval(
                 )
                 last_info = info
                 if done:
-                    ep_return_p0 += terminal_reward_from_outcome(
+                    ep_return_p0 += p0_reward_from_step(
                         reward_cfg,
                         reward_from_server=reward_raw,
                         actor_to_act_before_step=to_act_before,
-                        info=info,
                     )
                 obs, legal = next_obs, next_legal
             else:
@@ -1334,20 +1441,65 @@ def run_eval(
                 )
                 last_info = info
                 if done:
-                    ep_return_p0 += terminal_reward_from_outcome(
+                    ep_return_p0 += p0_reward_from_step(
                         reward_cfg,
                         reward_from_server=reward_raw,
                         actor_to_act_before_step=to_act_before,
-                        info=info,
                     )
                 obs, legal = next_obs, next_legal
 
         scores.append(ep_return_p0)
         endings[last_info] = endings.get(last_info, 0) + 1
+        if ep_return_p0 > 0:
+            p0_wins += 1
+        elif ep_return_p0 < 0:
+            p1_wins += 1
+        else:
+            ties += 1
+
+        term = (last_info or "").lower()
+        if "gin" in term:
+            if ep_return_p0 > 0:
+                gin_p0 += 1
+            elif ep_return_p0 < 0:
+                gin_p1 += 1
+            else:
+                unknown_end += 1
+        elif "knock" in term:
+            if ep_return_p0 > 0:
+                knock_p0 += 1
+            elif ep_return_p0 < 0:
+                knock_p1 += 1
+            else:
+                unknown_end += 1
+        elif "stock" in term:
+            stock_empty += 1
+        else:
+            unknown_end += 1
+
         print(f"[eval] game={i+1}/{games} opp={opp_name} score={ep_return_p0:.2f} info={last_info}")
 
+    total = max(games, 1)
+    p0_win_rate = p0_wins / total
+    p1_win_rate = p1_wins / total
+    p0_win_total = max(p0_wins, 1)
+    p1_win_total = max(p1_wins, 1)
+
     print(
-        f"[eval summary] opp={opp_name} games={games} mean={float(np.mean(scores)):.2f} std={float(np.std(scores)):.2f}"
+        f"[eval summary] opp={opp_name} games={games} "
+        f"mean={float(np.mean(scores)):.2f} std={float(np.std(scores)):.2f} "
+        f"p0_win%={p0_win_rate*100:.1f} p1_win%={p1_win_rate*100:.1f} ties={ties}"
+    )
+    print(
+        f"[eval p0 wins] total={p0_wins} gin={gin_p0} ({(gin_p0 / p0_win_total)*100:.1f}%) "
+        f"knock={knock_p0} ({(knock_p0 / p0_win_total)*100:.1f}%)"
+    )
+    print(
+        f"[eval p1 wins] total={p1_wins} gin={gin_p1} ({(gin_p1 / p1_win_total)*100:.1f}%) "
+        f"knock={knock_p1} ({(knock_p1 / p1_win_total)*100:.1f}%)"
+    )
+    print(
+        f"[eval ends] stock_empty={stock_empty} unknown={unknown_end}"
     )
     for k, v in sorted(endings.items(), key=lambda kv: kv[1], reverse=True)[:10]:
         print(f"[eval ending] count={v} info={k}")
@@ -1469,6 +1621,9 @@ def main() -> None:
         choices=["fixed", "score"],
         help="Terminal reward mode: 'fixed' (low-variance win/loss with gin bonus) or 'score' (server score).",
     )
+    parser.add_argument("--terminal_scale", type=float, default=1.0, help="Scale factor for terminal reward.")
+    parser.add_argument("--shape_scale", type=float, default=1.0, help="Scale factor for Phi shaping reward.")
+    parser.add_argument("--draw_penalty_scale", type=float, default=1.0, help="Scale factor for draw penalty.")
 
     # eval mode
     parser.add_argument("--eval", action="store_true", help="Run evaluation instead of training.")
@@ -1488,6 +1643,9 @@ def main() -> None:
         reward_from_p0_perspective=bool(args.reward_p0_perspective or not args.reward_actor_perspective),
         reward_from_actor_perspective=bool(args.reward_actor_perspective),
         terminal_mode=str(args.terminal_mode),
+        terminal_scale=float(args.terminal_scale),
+        shape_scale=float(args.shape_scale),
+        draw_penalty_scale=float(args.draw_penalty_scale),
     )
 
     ppo_cfg = PPOConfig(device=args.device)
