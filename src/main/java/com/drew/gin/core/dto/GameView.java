@@ -19,5 +19,8 @@ public record GameView(
         List<CardDto> handP1,
 
         List<ActionDto> legalActions,
-        Map<String, Object> debug
+        Map<String, Object> debug,
+        List<ActionDto> botActions,
+        String botError,
+        String botPolicy
 ) {}

@@ -18,6 +18,11 @@ service GinEnv {
 
   // Optional: fetch current state snapshot without stepping.
   rpc GetState(GetStateRequest) returns (GetStateResponse);
+
+  // Snapshot/restore for PIMC rollouts.
+  rpc Snapshot(SnapshotRequest) returns (SnapshotResponse);
+  rpc Restore(RestoreRequest) returns (RestoreResponse);
+  rpc SetDeterminization(SetDeterminizationRequest) returns (SetDeterminizationResponse);
 }
 
 message ResetRequest {
@@ -62,6 +67,36 @@ message GetStateRequest {
 }
 
 message GetStateResponse {
+  Observation obs = 1;
+  repeated Action legal_actions = 2;
+}
+
+message SnapshotRequest {
+  string session_id = 1;
+}
+
+message SnapshotResponse {
+  bytes snapshot_id = 1;
+}
+
+message RestoreRequest {
+  string session_id = 1;
+  bytes snapshot_id = 2;
+}
+
+message RestoreResponse {
+  Observation obs = 1;
+  repeated Action legal_actions = 2;
+}
+
+message SetDeterminizationRequest {
+  string session_id = 1;
+  int32 opponent_player = 2; // 0 or 1
+  repeated int32 opp_hand = 3;
+  repeated int32 stock_order = 4;
+}
+
+message SetDeterminizationResponse {
   Observation obs = 1;
   repeated Action legal_actions = 2;
 }

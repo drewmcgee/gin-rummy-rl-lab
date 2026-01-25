@@ -35,4 +35,10 @@ public class GameController {
         ActionDto a = new ActionDto(req.type(), req.cardId());
         return gameService.step(id, a, req.debug());
     }
+
+    @PostMapping("/{id}/step-with-bot")
+    public GameView stepWithBot(@PathVariable String id, @RequestBody StepGameRequest req) {
+        ActionDto a = new ActionDto(req.type(), req.cardId());
+        return gameService.stepWithBot(id, a, req.debug());
+    }
 }

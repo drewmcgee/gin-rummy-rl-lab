@@ -38,6 +38,27 @@ public final class GameState {
         this.rules = rules;
     }
 
+    public GameState copy() {
+        GameState s = new GameState(this.rules);
+        s.phase = this.phase;
+        s.toAct = this.toAct;
+        s.hand0.addAll(this.hand0);
+        s.hand1.addAll(this.hand1);
+        s.stock.addAll(this.stock);
+        s.discard.addAll(this.discard);
+        System.arraycopy(this.discardsP0, 0, s.discardsP0, 0, this.discardsP0.length);
+        System.arraycopy(this.discardsP1, 0, s.discardsP1, 0, this.discardsP1.length);
+        System.arraycopy(this.discardPickupsP0, 0, s.discardPickupsP0, 0, this.discardPickupsP0.length);
+        System.arraycopy(this.discardPickupsP1, 0, s.discardPickupsP1, 0, this.discardPickupsP1.length);
+        s.turnCount = this.turnCount;
+        s.drawCount = this.drawCount;
+        s.done = this.done;
+        s.rewardP0 = this.rewardP0;
+        s.terminalReason = this.terminalReason;
+        s.drewThisTurn = this.drewThisTurn;
+        return s;
+    }
+
     public List<Integer> hand(Player p) {
         return p == Player.P0 ? hand0 : hand1;
     }

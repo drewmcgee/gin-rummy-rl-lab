@@ -3,7 +3,7 @@
 import grpc
 import warnings
 
-import ginrl_pb2 as ginrl__pb2
+from . import ginrl_pb2 as ginrl__pb2
 
 GRPC_GENERATED_VERSION = '1.76.0'
 GRPC_VERSION = grpc.__version__
@@ -54,6 +54,21 @@ class GinEnvStub(object):
                 request_serializer=ginrl__pb2.GetStateRequest.SerializeToString,
                 response_deserializer=ginrl__pb2.GetStateResponse.FromString,
                 _registered_method=True)
+        self.Snapshot = channel.unary_unary(
+                '/ginrl.GinEnv/Snapshot',
+                request_serializer=ginrl__pb2.SnapshotRequest.SerializeToString,
+                response_deserializer=ginrl__pb2.SnapshotResponse.FromString,
+                _registered_method=True)
+        self.Restore = channel.unary_unary(
+                '/ginrl.GinEnv/Restore',
+                request_serializer=ginrl__pb2.RestoreRequest.SerializeToString,
+                response_deserializer=ginrl__pb2.RestoreResponse.FromString,
+                _registered_method=True)
+        self.SetDeterminization = channel.unary_unary(
+                '/ginrl.GinEnv/SetDeterminization',
+                request_serializer=ginrl__pb2.SetDeterminizationRequest.SerializeToString,
+                response_deserializer=ginrl__pb2.SetDeterminizationResponse.FromString,
+                _registered_method=True)
 
 
 class GinEnvServicer(object):
@@ -87,6 +102,25 @@ class GinEnvServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Snapshot(self, request, context):
+        """Snapshot/restore for PIMC rollouts.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def Restore(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetDeterminization(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_GinEnvServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -109,6 +143,21 @@ def add_GinEnvServicer_to_server(servicer, server):
                     servicer.GetState,
                     request_deserializer=ginrl__pb2.GetStateRequest.FromString,
                     response_serializer=ginrl__pb2.GetStateResponse.SerializeToString,
+            ),
+            'Snapshot': grpc.unary_unary_rpc_method_handler(
+                    servicer.Snapshot,
+                    request_deserializer=ginrl__pb2.SnapshotRequest.FromString,
+                    response_serializer=ginrl__pb2.SnapshotResponse.SerializeToString,
+            ),
+            'Restore': grpc.unary_unary_rpc_method_handler(
+                    servicer.Restore,
+                    request_deserializer=ginrl__pb2.RestoreRequest.FromString,
+                    response_serializer=ginrl__pb2.RestoreResponse.SerializeToString,
+            ),
+            'SetDeterminization': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetDeterminization,
+                    request_deserializer=ginrl__pb2.SetDeterminizationRequest.FromString,
+                    response_serializer=ginrl__pb2.SetDeterminizationResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -219,6 +268,87 @@ class GinEnv(object):
             '/ginrl.GinEnv/GetState',
             ginrl__pb2.GetStateRequest.SerializeToString,
             ginrl__pb2.GetStateResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Snapshot(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/ginrl.GinEnv/Snapshot',
+            ginrl__pb2.SnapshotRequest.SerializeToString,
+            ginrl__pb2.SnapshotResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Restore(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/ginrl.GinEnv/Restore',
+            ginrl__pb2.RestoreRequest.SerializeToString,
+            ginrl__pb2.RestoreResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetDeterminization(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/ginrl.GinEnv/SetDeterminization',
+            ginrl__pb2.SetDeterminizationRequest.SerializeToString,
+            ginrl__pb2.SetDeterminizationResponse.FromString,
             options,
             channel_credentials,
             insecure,

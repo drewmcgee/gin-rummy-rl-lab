@@ -23,7 +23,7 @@ public class GinEnvService extends GinEnvGrpc.GinEnvImplBase {
     private static final class Session {
         final String id;
         final GinEngine engine;
-        final GameState state;
+        GameState state;
 
         Session(String id, GinEngine engine, GameState state) {
             this.id = id;
@@ -33,6 +33,7 @@ public class GinEnvService extends GinEnvGrpc.GinEnvImplBase {
     }
 
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
+    private final Map<String, GameState> snapshots = new ConcurrentHashMap<>();
 
     @Override
     public void reset(ResetRequest request, StreamObserver<ResetResponse> responseObserver) {
@@ -73,6 +74,65 @@ public class GinEnvService extends GinEnvGrpc.GinEnvImplBase {
         responseObserver.onCompleted();
     }
 
+    @Override
+    public void getState(GetStateRequest request, StreamObserver<GetStateResponse> responseObserver) {
+        Session s = require(request.getSessionId());
+        GetStateResponse resp = GetStateResponse.newBuilder()
+                .setObs(toObs(s.state, request.getIncludePrivate()))
+                .addAllLegalActions(toLegal(s.engine, s.state))
+                .build();
+        responseObserver.onNext(resp);
+        responseObserver.onCompleted();
+    }
+
+    @Override
+    public void snapshot(SnapshotRequest request, StreamObserver<SnapshotResponse> responseObserver) {
+        Session s = require(request.getSessionId());
+        String snapshotId = UUID.randomUUID().toString();
+        snapshots.put(snapshotId, s.state.copy());
+        SnapshotResponse resp = SnapshotResponse.newBuilder()
+                .setSnapshotId(com.google.protobuf.ByteString.copyFromUtf8(snapshotId))
+                .build();
+        responseObserver.onNext(resp);
+        responseObserver.onCompleted();
+    }
+
+    @Override
+    public void restore(RestoreRequest request, StreamObserver<RestoreResponse> responseObserver) {
+        Session s = require(request.getSessionId());
+        String snapshotId = request.getSnapshotId().toStringUtf8();
+        GameState snap = snapshots.get(snapshotId);
+        if (snap == null) {
+            responseObserver.onError(
+                    Status.INVALID_ARGUMENT.withDescription("Unknown snapshot_id: " + snapshotId).asRuntimeException()
+            );
+            return;
+        }
+        s.state = snap.copy();
+        RestoreResponse resp = RestoreResponse.newBuilder()
+                .setObs(toObs(s.state, true))
+                .addAllLegalActions(toLegal(s.engine, s.state))
+                .build();
+        responseObserver.onNext(resp);
+        responseObserver.onCompleted();
+    }
+
+    @Override
+    public void setDeterminization(
+            SetDeterminizationRequest request,
+            StreamObserver<SetDeterminizationResponse> responseObserver
+    ) {
+        Session s = require(request.getSessionId());
+        Player target = request.getOpponentPlayer() == 0 ? Player.P0 : Player.P1;
+        applyDeterminization(s.state, target, request.getOppHandList(), request.getStockOrderList());
+        SetDeterminizationResponse resp = SetDeterminizationResponse.newBuilder()
+                .setObs(toObs(s.state, true))
+                .addAllLegalActions(toLegal(s.engine, s.state))
+                .build();
+        responseObserver.onNext(resp);
+        responseObserver.onCompleted();
+    }
+
     private Session require(String sessionId) {
         Session s = sessions.get(sessionId);
         if (s == null) throw new IllegalArgumentException("Unknown session_id: " + sessionId);
@@ -90,6 +150,50 @@ public class GinEnvService extends GinEnvGrpc.GinEnvImplBase {
                     .build());
         }
         return out;
+    }
+
+    private static void applyDeterminization(
+            GameState s,
+            Player opponentPlayer,
+            List<Integer> oppHand,
+            List<Integer> stockOrder
+    ) {
+        List<Integer> targetHand = (opponentPlayer == Player.P0) ? s.hand0 : s.hand1;
+        List<Integer> otherHand = (opponentPlayer == Player.P0) ? s.hand1 : s.hand0;
+
+        Set<Integer> used = new HashSet<>();
+        used.addAll(otherHand);
+        used.addAll(s.discard);
+
+        for (int card : oppHand) {
+            if (card < 0 || card >= 52) {
+                throw Status.INVALID_ARGUMENT.withDescription("Invalid card id in opp_hand: " + card).asRuntimeException();
+            }
+            if (!used.add(card)) {
+                throw Status.INVALID_ARGUMENT.withDescription("Duplicate card in opp_hand: " + card).asRuntimeException();
+            }
+        }
+
+        int expectedStock = 52 - used.size();
+        if (stockOrder.size() != expectedStock) {
+            throw Status.INVALID_ARGUMENT.withDescription(
+                    "stock_order size mismatch. expected=" + expectedStock + " actual=" + stockOrder.size()
+            ).asRuntimeException();
+        }
+
+        for (int card : stockOrder) {
+            if (card < 0 || card >= 52) {
+                throw Status.INVALID_ARGUMENT.withDescription("Invalid card id in stock_order: " + card).asRuntimeException();
+            }
+            if (!used.add(card)) {
+                throw Status.INVALID_ARGUMENT.withDescription("Duplicate card in stock_order: " + card).asRuntimeException();
+            }
+        }
+
+        targetHand.clear();
+        targetHand.addAll(oppHand);
+        s.stock.clear();
+        s.stock.addAll(stockOrder);
     }
 
     private static com.drew.gin.core.game.Action fromProto(Action a) {
@@ -135,8 +239,18 @@ public class GinEnvService extends GinEnvGrpc.GinEnvImplBase {
         b.setDiscardTop(s.discard.isEmpty() ? -1 : s.discard.get(s.discard.size() - 1));
         b.setDone(s.done);
         b.setTerminalReason(s.terminalReason == null ? "" : s.terminalReason);
-        b.setDeadwoodP0(p0_deadwood);
-        b.setDeadwoodP1(p1_deadwood);
+        if (includePrivate) {
+            b.setDeadwoodP0(p0_deadwood);
+            b.setDeadwoodP1(p1_deadwood);
+        } else {
+            if (s.toAct == Player.P0) {
+                b.setDeadwoodP0(p0_deadwood);
+                b.setDeadwoodP1(-1);
+            } else {
+                b.setDeadwoodP0(-1);
+                b.setDeadwoodP1(p1_deadwood);
+            }
+        }
         b.setTurnCount(s.turnCount);
         b.setDrawCount(s.drawCount);
 

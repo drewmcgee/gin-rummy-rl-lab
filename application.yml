@@ -1,3 +1,8 @@
 grpc:
   server:
     port: 9090
+
+gin:
+  policy:
+    endpoint: http://localhost:5005/policy/act
+    timeoutMs: 2000

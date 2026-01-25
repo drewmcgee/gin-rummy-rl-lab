@@ -4,7 +4,11 @@ import com.drew.gin.core.game.Card;
 import com.drew.gin.core.dto.ActionDto;
 import com.drew.gin.core.dto.GameView;
 import com.drew.gin.core.dto.CardDto;
+import com.drew.gin.core.dto.PolicyRequest;
+import com.drew.gin.core.dto.PolicyResponse;
 import com.drew.gin.core.game.*;
+import com.drew.gin.policy.PolicyClient;
+import com.drew.gin.policy.PolicyObservationMapper;
 
 import org.springframework.stereotype.Service;
 
@@ -29,6 +33,11 @@ public class GameService {
     }
 
     private final Map<String, Session> games = new ConcurrentHashMap<>();
+    private final PolicyClient policyClient;
+
+    public GameService(PolicyClient policyClient) {
+        this.policyClient = policyClient;
+    }
 
     public GameView newGame(Long seedOpt, boolean debug) {
         long seed = (seedOpt != null) ? seedOpt : new Random().nextLong();
@@ -51,6 +60,68 @@ public class GameService {
         Session s = require(id);
         s.engine.step(s.state, fromDto(action));
         return toView(s, debug);
+    }
+
+    public GameView stepWithBot(String id, ActionDto action, boolean debug) {
+        Session s = require(id);
+        s.engine.step(s.state, fromDto(action));
+
+        List<ActionDto> botActions = new ArrayList<>();
+        String botError = null;
+        String botPolicy = null;
+
+        while (!s.state.done && s.state.toAct == Player.P1) {
+            List<ActionDto> legal = s.engine.legalActions(s.state).stream()
+                    .map(GameService::toDto)
+                    .toList();
+
+            PolicyResponse resp = policyClient.act(new PolicyRequest(
+                    PolicyObservationMapper.fromState(s.state, false),
+                    legal
+            ));
+
+            if (resp.error() != null && !resp.error().isBlank()) {
+                botError = resp.error();
+                break;
+            }
+            if (resp.action() == null) {
+                botError = "Policy returned no action.";
+                break;
+            }
+
+            boolean legalChoice = legal.stream().anyMatch(a -> {
+                if (!a.type().equals(resp.action().type())) return false;
+                Integer left = a.cardId();
+                Integer right = resp.action().cardId();
+                int leftVal = left == null ? -1 : left;
+                int rightVal = right == null ? -1 : right;
+                return leftVal == rightVal;
+            });
+            if (!legalChoice) {
+                botError = "Policy chose illegal action: " + resp.action().type() + " " + resp.action().cardId();
+                break;
+            }
+
+            try {
+                s.engine.step(s.state, fromDto(resp.action()));
+            } catch (RuntimeException e) {
+                botError = "Policy action failed: " + e.getMessage();
+                break;
+            }
+
+            botActions.add(resp.action());
+            if (resp.policyId() != null && !resp.policyId().isBlank()) {
+                botPolicy = resp.policyId();
+            }
+        }
+
+        return toView(
+                s,
+                debug,
+                botActions.isEmpty() ? null : botActions,
+                botError,
+                botPolicy
+        );
     }
 
     private Session require(String id) {
@@ -88,6 +159,10 @@ public class GameService {
     }
 
     private GameView toView(Session sess, boolean debug) {
+        return toView(sess, debug, null, null, null);
+    }
+
+    private GameView toView(Session sess, boolean debug, List<ActionDto> botActions, String botError, String botPolicy) {
         GameState s = sess.state;
 
         // discardTop
@@ -120,7 +195,10 @@ public class GameService {
                 hand0,
                 hand1,
                 legal,
-                dbg
+                dbg,
+                botActions,
+                botError,
+                botPolicy
         );
     }
 }

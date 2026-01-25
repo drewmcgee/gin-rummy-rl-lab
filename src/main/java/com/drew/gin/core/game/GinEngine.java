@@ -161,14 +161,15 @@ public final class GinEngine {
 
         // Phase 1: no layoff
         int scoreForKnocker;
-        if (od <= kd) {
+        boolean undercut = od <= kd;
+        if (undercut) {
             // undercut: opponent wins diff + bonus
             scoreForKnocker = (od - kd) - s.rules.undercutBonus(); // negative
         } else {
             scoreForKnocker = (od - kd); // positive
         }
 
-        endHand(s, "KNOCK", scoreFromP0Perspective(knocker, scoreForKnocker));
+        endHand(s, undercut ? "KNOCK_UNDERCUT" : "KNOCK", scoreFromP0Perspective(knocker, scoreForKnocker));
     }
 
 

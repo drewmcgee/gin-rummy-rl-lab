@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0bginrl.proto\x12\x05ginrl\"F\n\x0cResetRequest\x12\x0c\n\x04seed\x18\x01 \x01(\x03\x12\x0f\n\x07ruleset\x18\x02 \x01(\t\x12\x17\n\x0finclude_private\x18\x03 \x01(\x08\"j\n\rResetResponse\x12\x12\n\nsession_id\x18\x01 \x01(\t\x12\x1f\n\x03obs\x18\x02 \x01(\x0b\x32\x12.ginrl.Observation\x12$\n\rlegal_actions\x18\x03 \x03(\x0b\x32\r.ginrl.Action\"Y\n\x0bStepRequest\x12\x12\n\nsession_id\x18\x01 \x01(\t\x12\x1d\n\x06\x61\x63tion\x18\x02 \x01(\x0b\x32\r.ginrl.Action\x12\x17\n\x0finclude_private\x18\x03 \x01(\x08\"\x81\x01\n\x0cStepResponse\x12\x1f\n\x03obs\x18\x01 \x01(\x0b\x32\x12.ginrl.Observation\x12\x0e\n\x06reward\x18\x02 \x01(\x02\x12\x0c\n\x04\x64one\x18\x03 \x01(\x08\x12\x0c\n\x04info\x18\x04 \x01(\t\x12$\n\rlegal_actions\x18\x05 \x03(\x0b\x32\r.ginrl.Action\"5\n\x10\x42\x61tchStepRequest\x12!\n\x05steps\x18\x01 \x03(\x0b\x32\x12.ginrl.StepRequest\"9\n\x11\x42\x61tchStepResponse\x12$\n\x07results\x18\x01 \x03(\x0b\x32\x13.ginrl.StepResponse\">\n\x0fGetStateRequest\x12\x12\n\nsession_id\x18\x01 \x01(\t\x12\x17\n\x0finclude_private\x18\x02 \x01(\x08\"Y\n\x10GetStateResponse\x12\x1f\n\x03obs\x18\x01 \x01(\x0b\x32\x12.ginrl.Observation\x12$\n\rlegal_actions\x18\x02 \x03(\x0b\x32\r.ginrl.Action\"\xd1\x02\n\x0bObservation\x12\x0e\n\x06to_act\x18\x01 \x01(\x05\x12\r\n\x05phase\x18\x02 \x01(\x05\x12\x13\n\x0bstock_count\x18\x03 \x01(\x05\x12\x13\n\x0b\x64iscard_top\x18\x04 \x01(\x05\x12\x15\n\rdiscard_count\x18\x05 \x01(\x05\x12\x14\n\x0c\x64iscard_pile\x18\x0c \x03(\x05\x12\x14\n\x0copp_discards\x18\r \x03(\x05\x12\x1b\n\x13opp_discard_pickups\x18\x0e \x03(\x05\x12\x12\n\nturn_count\x18\x0f \x01(\x05\x12\x12\n\ndraw_count\x18\x10 \x01(\x05\x12\x0f\n\x07hand_p0\x18\x06 \x03(\x05\x12\x0f\n\x07hand_p1\x18\x07 \x03(\x05\x12\x0c\n\x04\x64one\x18\x08 \x01(\x08\x12\x17\n\x0fterminal_reason\x18\t \x01(\t\x12\x13\n\x0b\x64\x65\x61\x64wood_p0\x18\n \x01(\x05\x12\x13\n\x0b\x64\x65\x61\x64wood_p1\x18\x0b \x01(\x05\":\n\x06\x41\x63tion\x12\x1f\n\x04type\x18\x01 \x01(\x0e\x32\x11.ginrl.ActionType\x12\x0f\n\x07\x63\x61rd_id\x18\x02 \x01(\x05*O\n\nActionType\x12\x0e\n\nDRAW_STOCK\x10\x00\x12\x10\n\x0c\x44RAW_DISCARD\x10\x01\x12\x0b\n\x07\x44ISCARD\x10\x02\x12\t\n\x05KNOCK\x10\x03\x12\x07\n\x03GIN\x10\x04\x32\xea\x01\n\x06GinEnv\x12\x32\n\x05Reset\x12\x13.ginrl.ResetRequest\x1a\x14.ginrl.ResetResponse\x12/\n\x04Step\x12\x12.ginrl.StepRequest\x1a\x13.ginrl.StepResponse\x12>\n\tBatchStep\x12\x17.ginrl.BatchStepRequest\x1a\x18.ginrl.BatchStepResponse\x12;\n\x08GetState\x12\x16.ginrl.GetStateRequest\x1a\x17.ginrl.GetStateResponseB!\n\x11\x63om.drew.gin.grpcB\nGinRlProtoP\x01\x62\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0bginrl.proto\x12\x05ginrl\"F\n\x0cResetRequest\x12\x0c\n\x04seed\x18\x01 \x01(\x03\x12\x0f\n\x07ruleset\x18\x02 \x01(\t\x12\x17\n\x0finclude_private\x18\x03 \x01(\x08\"j\n\rResetResponse\x12\x12\n\nsession_id\x18\x01 \x01(\t\x12\x1f\n\x03obs\x18\x02 \x01(\x0b\x32\x12.ginrl.Observation\x12$\n\rlegal_actions\x18\x03 \x03(\x0b\x32\r.ginrl.Action\"Y\n\x0bStepRequest\x12\x12\n\nsession_id\x18\x01 \x01(\t\x12\x1d\n\x06\x61\x63tion\x18\x02 \x01(\x0b\x32\r.ginrl.Action\x12\x17\n\x0finclude_private\x18\x03 \x01(\x08\"\x81\x01\n\x0cStepResponse\x12\x1f\n\x03obs\x18\x01 \x01(\x0b\x32\x12.ginrl.Observation\x12\x0e\n\x06reward\x18\x02 \x01(\x02\x12\x0c\n\x04\x64one\x18\x03 \x01(\x08\x12\x0c\n\x04info\x18\x04 \x01(\t\x12$\n\rlegal_actions\x18\x05 \x03(\x0b\x32\r.ginrl.Action\"5\n\x10\x42\x61tchStepRequest\x12!\n\x05steps\x18\x01 \x03(\x0b\x32\x12.ginrl.StepRequest\"9\n\x11\x42\x61tchStepResponse\x12$\n\x07results\x18\x01 \x03(\x0b\x32\x13.ginrl.StepResponse\">\n\x0fGetStateRequest\x12\x12\n\nsession_id\x18\x01 \x01(\t\x12\x17\n\x0finclude_private\x18\x02 \x01(\x08\"Y\n\x10GetStateResponse\x12\x1f\n\x03obs\x18\x01 \x01(\x0b\x32\x12.ginrl.Observation\x12$\n\rlegal_actions\x18\x02 \x03(\x0b\x32\r.ginrl.Action\"%\n\x0fSnapshotRequest\x12\x12\n\nsession_id\x18\x01 \x01(\t\"\'\n\x10SnapshotResponse\x12\x13\n\x0bsnapshot_id\x18\x01 \x01(\x0c\"9\n\x0eRestoreRequest\x12\x12\n\nsession_id\x18\x01 \x01(\t\x12\x13\n\x0bsnapshot_id\x18\x02 \x01(\x0c\"X\n\x0fRestoreResponse\x12\x1f\n\x03obs\x18\x01 \x01(\x0b\x32\x12.ginrl.Observation\x12$\n\rlegal_actions\x18\x02 \x03(\x0b\x32\r.ginrl.Action\"o\n\x19SetDeterminizationRequest\x12\x12\n\nsession_id\x18\x01 \x01(\t\x12\x17\n\x0fopponent_player\x18\x02 \x01(\x05\x12\x10\n\x08opp_hand\x18\x03 \x03(\x05\x12\x13\n\x0bstock_order\x18\x04 \x03(\x05\"c\n\x1aSetDeterminizationResponse\x12\x1f\n\x03obs\x18\x01 \x01(\x0b\x32\x12.ginrl.Observation\x12$\n\rlegal_actions\x18\x02 \x03(\x0b\x32\r.ginrl.Action\"\xd1\x02\n\x0bObservation\x12\x0e\n\x06to_act\x18\x01 \x01(\x05\x12\r\n\x05phase\x18\x02 \x01(\x05\x12\x13\n\x0bstock_count\x18\x03 \x01(\x05\x12\x13\n\x0b\x64iscard_top\x18\x04 \x01(\x05\x12\x15\n\rdiscard_count\x18\x05 \x01(\x05\x12\x14\n\x0c\x64iscard_pile\x18\x0c \x03(\x05\x12\x14\n\x0copp_discards\x18\r \x03(\x05\x12\x1b\n\x13opp_discard_pickups\x18\x0e \x03(\x05\x12\x12\n\nturn_count\x18\x0f \x01(\x05\x12\x12\n\ndraw_count\x18\x10 \x01(\x05\x12\x0f\n\x07hand_p0\x18\x06 \x03(\x05\x12\x0f\n\x07hand_p1\x18\x07 \x03(\x05\x12\x0c\n\x04\x64one\x18\x08 \x01(\x08\x12\x17\n\x0fterminal_reason\x18\t \x01(\t\x12\x13\n\x0b\x64\x65\x61\x64wood_p0\x18\n \x01(\x05\x12\x13\n\x0b\x64\x65\x61\x64wood_p1\x18\x0b \x01(\x05\":\n\x06\x41\x63tion\x12\x1f\n\x04type\x18\x01 \x01(\x0e\x32\x11.ginrl.ActionType\x12\x0f\n\x07\x63\x61rd_id\x18\x02 \x01(\x05*O\n\nActionType\x12\x0e\n\nDRAW_STOCK\x10\x00\x12\x10\n\x0c\x44RAW_DISCARD\x10\x01\x12\x0b\n\x07\x44ISCARD\x10\x02\x12\t\n\x05KNOCK\x10\x03\x12\x07\n\x03GIN\x10\x04\x32\xbc\x03\n\x06GinEnv\x12\x32\n\x05Reset\x12\x13.ginrl.ResetRequest\x1a\x14.ginrl.ResetResponse\x12/\n\x04Step\x12\x12.ginrl.StepRequest\x1a\x13.ginrl.StepResponse\x12>\n\tBatchStep\x12\x17.ginrl.BatchStepRequest\x1a\x18.ginrl.BatchStepResponse\x12;\n\x08GetState\x12\x16.ginrl.GetStateRequest\x1a\x17.ginrl.GetStateResponse\x12;\n\x08Snapshot\x12\x16.ginrl.SnapshotRequest\x1a\x17.ginrl.SnapshotResponse\x12\x38\n\x07Restore\x12\x15.ginrl.RestoreRequest\x1a\x16.ginrl.RestoreResponse\x12Y\n\x12SetDeterminization\x12 .ginrl.SetDeterminizationRequest\x1a!.ginrl.SetDeterminizationResponseB!\n\x11\x63om.drew.gin.grpcB\nGinRlProtoP\x01\x62\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -32,8 +32,8 @@ _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'ginrl_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   _globals['DESCRIPTOR']._loaded_options = None
   _globals['DESCRIPTOR']._serialized_options = b'\n\021com.drew.gin.grpcB\nGinRlProtoP\001'
-  _globals['_ACTIONTYPE']._serialized_start=1094
-  _globals['_ACTIONTYPE']._serialized_end=1173
+  _globals['_ACTIONTYPE']._serialized_start=1537
+  _globals['_ACTIONTYPE']._serialized_end=1616
   _globals['_RESETREQUEST']._serialized_start=22
   _globals['_RESETREQUEST']._serialized_end=92
   _globals['_RESETRESPONSE']._serialized_start=94
@@ -50,10 +50,22 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_GETSTATEREQUEST']._serialized_end=601
   _globals['_GETSTATERESPONSE']._serialized_start=603
   _globals['_GETSTATERESPONSE']._serialized_end=692
-  _globals['_OBSERVATION']._serialized_start=695
-  _globals['_OBSERVATION']._serialized_end=1032
-  _globals['_ACTION']._serialized_start=1034
-  _globals['_ACTION']._serialized_end=1092
-  _globals['_GINENV']._serialized_start=1176
-  _globals['_GINENV']._serialized_end=1410
+  _globals['_SNAPSHOTREQUEST']._serialized_start=694
+  _globals['_SNAPSHOTREQUEST']._serialized_end=731
+  _globals['_SNAPSHOTRESPONSE']._serialized_start=733
+  _globals['_SNAPSHOTRESPONSE']._serialized_end=772
+  _globals['_RESTOREREQUEST']._serialized_start=774
+  _globals['_RESTOREREQUEST']._serialized_end=831
+  _globals['_RESTORERESPONSE']._serialized_start=833
+  _globals['_RESTORERESPONSE']._serialized_end=921
+  _globals['_SETDETERMINIZATIONREQUEST']._serialized_start=923
+  _globals['_SETDETERMINIZATIONREQUEST']._serialized_end=1034
+  _globals['_SETDETERMINIZATIONRESPONSE']._serialized_start=1036
+  _globals['_SETDETERMINIZATIONRESPONSE']._serialized_end=1135
+  _globals['_OBSERVATION']._serialized_start=1138
+  _globals['_OBSERVATION']._serialized_end=1475
+  _globals['_ACTION']._serialized_start=1477
+  _globals['_ACTION']._serialized_end=1535
+  _globals['_GINENV']._serialized_start=1619
+  _globals['_GINENV']._serialized_end=2063
 # @@protoc_insertion_point(module_scope)

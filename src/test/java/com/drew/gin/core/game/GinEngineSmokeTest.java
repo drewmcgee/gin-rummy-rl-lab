@@ -156,7 +156,7 @@ public class GinEngineSmokeTest {
         eng.step(s, Action.knock(discard));
 
         assertTrue(s.done);
-        assertEquals("KNOCK", s.terminalReason);
+        assertEquals("KNOCK_UNDERCUT", s.terminalReason);
 
         // undercut: (od - kd) - undercutBonus = (0 - 10) - 25 = -35
         assertEquals(-35, s.rewardP0);
