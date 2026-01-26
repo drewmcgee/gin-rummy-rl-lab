@@ -1,5 +1,10 @@
 HELP.md
 target/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.DS_Store
 .mvn/wrapper/maven-wrapper.jar
 !**/src/main/**/target/
 !**/src/test/**/target/
@@ -34,5 +39,10 @@ build/
 
 
 ### gin_bot
+gin_bot/src/*.egg-info/
 gin_bot/checkpoints/
 gin_bot/checkpoints_manual/
+gin_bot/cpp/build/
+
+### vendored dependencies
+third_party/
