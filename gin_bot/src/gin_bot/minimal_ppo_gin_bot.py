@@ -680,7 +680,15 @@ def terminal_reward_from_outcome(
 # PPO model
 # -----------------------------
 class ActorCritic(nn.Module):
-    def __init__(self, obs_dim: int, n_actions: int, hidden: int = 256, layers: int = 2):
+    def __init__(
+            self,
+            obs_dim: int,
+            n_actions: int,
+            hidden: int = 256,
+            layers: int = 2,
+            value_head_layers: int = 1,
+            value_head_hidden: Optional[int] = None,
+    ):
         super().__init__()
         if layers < 1:
             raise ValueError("layers must be >= 1")
@@ -689,7 +697,18 @@ class ActorCritic(nn.Module):
             blocks.extend([nn.Linear(hidden, hidden), nn.Tanh()])
         self.shared = nn.Sequential(*blocks)
         self.actor = nn.Linear(hidden, n_actions)
-        self.critic = nn.Linear(hidden, 1)
+        if value_head_layers < 1:
+            raise ValueError("value_head_layers must be >= 1")
+        if value_head_hidden is None:
+            value_head_hidden = hidden
+        if value_head_layers == 1:
+            self.critic = nn.Linear(hidden, 1)
+        else:
+            vblocks = [nn.Linear(hidden, value_head_hidden), nn.Tanh()]
+            for _ in range(value_head_layers - 2):
+                vblocks.extend([nn.Linear(value_head_hidden, value_head_hidden), nn.Tanh()])
+            vblocks.append(nn.Linear(value_head_hidden, 1))
+            self.critic = nn.Sequential(*vblocks)
 
     def forward(self, obs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         z = self.shared(obs)
@@ -868,6 +887,8 @@ class PPOConfig:
     seed: int = 0
     model_hidden: int = 256
     model_layers: int = 2
+    value_head_layers: int = 1
+    value_head_hidden: int = 0
 
 
 def ppo_update(
@@ -1279,6 +1300,11 @@ def _save_pimc_shard(
         mask_buf: List[np.ndarray],
         ret_score_buf: List[float],
         ret_fixed_buf: List[float],
+        obs_644_buf: Optional[List[np.ndarray]] = None,
+        opp_hand_buf: Optional[List[np.ndarray]] = None,
+        q_actions_buf: Optional[List[np.ndarray]] = None,
+        q_values_buf: Optional[List[np.ndarray]] = None,
+        q_counts_buf: Optional[List[int]] = None,
 ) -> str:
     _ensure_dir(out_dir)
     obs_arr = np.stack(obs_buf).astype(np.float32, copy=False)
@@ -1287,14 +1313,22 @@ def _save_pimc_shard(
     ret_score_arr = np.array(ret_score_buf, dtype=np.float32)
     ret_fixed_arr = np.array(ret_fixed_buf, dtype=np.float32)
     path = os.path.join(out_dir, f"pimc_shard_{shard_idx:05d}.npz")
-    np.savez_compressed(
-        path,
-        obs=obs_arr,
-        act=act_arr,
-        mask=mask_arr,
-        ret_score=ret_score_arr,
-        ret_fixed=ret_fixed_arr,
-    )
+    payload = {
+        "obs": obs_arr,
+        "act": act_arr,
+        "mask": mask_arr,
+        "ret_score": ret_score_arr,
+        "ret_fixed": ret_fixed_arr,
+    }
+    if obs_644_buf is not None:
+        payload["obs_644"] = np.stack(obs_644_buf).astype(np.float32, copy=False)
+    if opp_hand_buf is not None:
+        payload["opp_hand"] = np.stack(opp_hand_buf).astype(np.float32, copy=False)
+    if q_actions_buf is not None and q_values_buf is not None and q_counts_buf is not None:
+        payload["q_actions"] = np.stack(q_actions_buf).astype(np.int64, copy=False)
+        payload["q_values"] = np.stack(q_values_buf).astype(np.float32, copy=False)
+        payload["q_counts"] = np.array(q_counts_buf, dtype=np.int64)
+    np.savez_compressed(path, **payload)
     return path
 
 
@@ -1326,6 +1360,9 @@ def generate_bc_dataset(
         ep_obs: List[np.ndarray] = []
         ep_act: List[int] = []
         ep_mask: List[np.ndarray] = []
+        ep_q_actions: List[np.ndarray] = []
+        ep_q_values: List[np.ndarray] = []
+        ep_q_counts: List[int] = []
         while not done and steps < max_steps:
             to_act_before = int(obs.to_act)
             if to_act_before == 0:
@@ -1561,6 +1598,8 @@ def run_training(
         n_actions=N_ACTIONS,
         hidden=ppo_cfg.model_hidden,
         layers=ppo_cfg.model_layers,
+        value_head_layers=ppo_cfg.value_head_layers,
+        value_head_hidden=ppo_cfg.value_head_hidden,
     ).to(ppo_cfg.device)
     optimizer = optim.Adam(model.parameters(), lr=ppo_cfg.lr)
 
@@ -1579,6 +1618,8 @@ def run_training(
                 n_actions=N_ACTIONS,
                 hidden=ppo_cfg.model_hidden,
                 layers=ppo_cfg.model_layers,
+                value_head_layers=ppo_cfg.value_head_layers,
+                value_head_hidden=ppo_cfg.value_head_hidden,
             ).to(ppo_cfg.device)
             ckpt = torch.load(path, map_location=ppo_cfg.device)
             filtered, _expanded = _filter_state_dict_for_model(ckpt.get("model_state_dict", {}), sp_model)
@@ -2352,6 +2393,8 @@ def run_training(
                     n_actions=N_ACTIONS,
                     hidden=ppo_cfg.model_hidden,
                     layers=ppo_cfg.model_layers,
+                    value_head_layers=ppo_cfg.value_head_layers,
+                    value_head_hidden=ppo_cfg.value_head_hidden,
                 ).to(ppo_cfg.device)
                 sp_model.load_state_dict(model.state_dict(), strict=False)
                 short_self_play_models.append(sp_model)
@@ -2402,6 +2445,8 @@ def run_training(
                         n_actions=N_ACTIONS,
                         hidden=ppo_cfg.model_hidden,
                         layers=ppo_cfg.model_layers,
+                        value_head_layers=ppo_cfg.value_head_layers,
+                        value_head_hidden=ppo_cfg.value_head_hidden,
                     ).to(ppo_cfg.device)
                     best_eval_model.load_state_dict(model.state_dict(), strict=False)
                     torch.save({"model_state_dict": model.state_dict(), "episode": int(episode_counter)}, best_eval_path)
@@ -2501,6 +2546,7 @@ def run_eval(
         pimc_dataset_dir: Optional[str] = None,
         pimc_shard_size: int = 100_000,
         eval_interim_every: int = 25,
+        compile_model: bool = False,
 ) -> None:
     client = GinClient(grpc_target)
     model = ActorCritic(
@@ -2508,6 +2554,8 @@ def run_eval(
         n_actions=N_ACTIONS,
         hidden=ppo_cfg.model_hidden,
         layers=ppo_cfg.model_layers,
+        value_head_layers=ppo_cfg.value_head_layers,
+        value_head_hidden=ppo_cfg.value_head_hidden,
     ).to(ppo_cfg.device)
 
     if not os.path.exists(checkpoint_path):
@@ -2518,6 +2566,12 @@ def run_eval(
     if not filtered:
         raise RuntimeError(f"Checkpoint incompatible with current model: {checkpoint_path}")
     model.load_state_dict(filtered, strict=False)
+    if compile_model:
+        try:
+            model = torch.compile(model)
+            print("[eval] compiled model")
+        except Exception as exc:  # pragma: no cover - compile is optional
+            print(f"[eval] torch.compile unavailable, continuing uncompiled: {exc}")
     print(
         f"[eval] {checkpoint_path}: "
         f"{_summarize_state_dict_filter(ckpt.get('model_state_dict', {}), model, filtered, expanded_obs=expanded_obs)}"
@@ -2545,6 +2599,8 @@ def run_eval(
                 n_actions=N_ACTIONS,
                 hidden=ppo_cfg.model_hidden,
                 layers=ppo_cfg.model_layers,
+                value_head_layers=ppo_cfg.value_head_layers,
+                value_head_hidden=ppo_cfg.value_head_hidden,
             ).to(ppo_cfg.device)
             ckpt_sp = torch.load(path, map_location=ppo_cfg.device)
             sp_model.load_state_dict(ckpt_sp.get("model_state_dict", {}), strict=False)
@@ -2668,6 +2724,9 @@ def run_eval(
     pimc_mask_buf: List[np.ndarray] = []
     pimc_score_buf: List[float] = []
     pimc_fixed_buf: List[float] = []
+    pimc_q_actions_buf: List[np.ndarray] = []
+    pimc_q_values_buf: List[np.ndarray] = []
+    pimc_q_counts_buf: List[int] = []
     pimc_shard_idx = 0
     dataset_dir = pimc_dataset_dir
     if pimc_save_dataset:
@@ -2703,6 +2762,9 @@ def run_eval(
         ep_obs: List[np.ndarray] = []
         ep_act: List[int] = []
         ep_mask: List[np.ndarray] = []
+        ep_q_actions: List[np.ndarray] = []
+        ep_q_values: List[np.ndarray] = []
+        ep_q_counts: List[int] = []
 
         while not done:
             to_act_before = int(obs.to_act)
@@ -2892,6 +2954,7 @@ def run_eval(
                     pimc_mask_buf,
                     pimc_score_buf,
                     pimc_fixed_buf,
+                    None,
                 )
                 pimc_obs_buf = []
                 pimc_act_buf = []
@@ -2952,6 +3015,510 @@ def run_eval(
             pimc_mask_buf,
             pimc_score_buf,
             pimc_fixed_buf,
+            None,
+        )
+        print(f"[pimc] saved dataset shards to {dataset_dir}")
+
+
+def run_eval_openspiel(
+        games: int,
+        ppo_cfg: PPOConfig,
+        checkpoint_path: str,
+        opponent_name: str,
+        agent_type: str,
+        pimc_top_n: int,
+        pimc_determinization_m: int,
+        pimc_rollout_policy: str,
+        pimc_rollout_policy_self: str,
+        pimc_rollout_policy_opp: str,
+        pimc_reward_mode: str,
+        pimc_max_rollout_steps: int,
+        pimc_seed: int,
+        pimc_force_include_gin: bool,
+        pimc_knock_max_deadwood: int,
+        pimc_leaf_depth: int,
+        pimc_leaf_value: str,
+        pimc_leaf_rollout_prob: float,
+        pimc_branch_depth: int,
+        pimc_branch_top_n: int,
+        eval_interim_every: int,
+        pimc_save_dataset: bool,
+        pimc_dataset_dir: Optional[str],
+        pimc_shard_size: int,
+        pimc_save_q_values: bool,
+        pimc_save_obs_644: bool,
+        pimc_save_opp_hand: bool,
+        eval_obs_key: str,
+        eval_action_space: str,
+        openspiel_mcts_sims: int,
+        openspiel_mcts_rollouts: int,
+        openspiel_mcts_uct_c: float,
+        openspiel_mcts_seed: int,
+        openspiel_mcts_max_memory_mb: int,
+        openspiel_ismcts_sims: int,
+        openspiel_ismcts_rollouts: int,
+        openspiel_ismcts_uct_c: float,
+        openspiel_ismcts_seed: int,
+        openspiel_ismcts_max_world_samples: int,
+        pimc_belief_checkpoint: Optional[str],
+        pimc_belief_model_hidden: int,
+        pimc_belief_model_layers: int,
+        pimc_belief_head_hidden: int,
+        pimc_belief_head_layers: int,
+        pimc_belief_resample_factor: int,
+        pimc_belief_temperature: float,
+        compile_model: bool,
+        eval_debug: bool = False,
+) -> None:
+    from gin_bot.envs.openspiel_env import (
+        OpenSpielGinRummyEnv,
+        build_model_obs,
+        meld_hunter_action_from_openspiel,
+        legal_mask_from_openspiel,
+        model_action_to_openspiel_with_pass,
+    )
+    from gin_bot.agents.openspiel_pimc_agent import OpenSpielPIMCAgent
+
+    obs_dim = OBS_DIM if eval_obs_key == "obs" else 644
+    n_actions = N_ACTIONS if eval_action_space == "ours" else 56
+    model = ActorCritic(
+        obs_dim=obs_dim,
+        n_actions=n_actions,
+        hidden=ppo_cfg.model_hidden,
+        layers=ppo_cfg.model_layers,
+        value_head_layers=ppo_cfg.value_head_layers,
+        value_head_hidden=ppo_cfg.value_head_hidden,
+    ).to(ppo_cfg.device)
+
+    if not os.path.exists(checkpoint_path):
+        raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
+
+    ckpt = torch.load(checkpoint_path, map_location=ppo_cfg.device)
+    filtered, _ = _filter_state_dict_for_model(ckpt.get("model_state_dict", {}), model)
+    if not filtered:
+        raise RuntimeError(f"Checkpoint incompatible with current model: {checkpoint_path}")
+    model.load_state_dict(filtered, strict=False)
+    if compile_model:
+        try:
+            model = torch.compile(model)
+            print("[eval] compiled model")
+        except Exception as exc:  # pragma: no cover - compile is optional
+            print(f"[eval] torch.compile unavailable, continuing uncompiled: {exc}")
+
+    env = OpenSpielGinRummyEnv()
+    belief_model = None
+    if pimc_belief_checkpoint:
+        from gin_bot.train_belief_head import BeliefHead, BeliefWithShared
+        belief_base = ActorCritic(
+            obs_dim=644,
+            n_actions=56,
+            hidden=pimc_belief_model_hidden,
+            layers=pimc_belief_model_layers,
+        ).to(ppo_cfg.device)
+        belief_head = BeliefHead(
+            in_dim=pimc_belief_model_hidden,
+            hidden=pimc_belief_head_hidden,
+            layers=pimc_belief_head_layers,
+        ).to(ppo_cfg.device)
+        belief_model = BeliefWithShared(belief_base.shared, belief_head).to(ppo_cfg.device)
+        ckpt = torch.load(pimc_belief_checkpoint, map_location=ppo_cfg.device)
+        belief_model.load_state_dict(ckpt.get("model_state_dict", {}), strict=False)
+        belief_model.eval()
+    mcts_bot = None
+    ismcts_bot = None
+    pimc_agent = None
+    pimc_agent_opp = None
+    if agent_type == "pimc":
+        rollout_policy = pimc_rollout_policy
+        pimc_agent = OpenSpielPIMCAgent(
+            model,
+            device=ppo_cfg.device,
+            game=env.game,
+            player_id=0,
+            top_n=pimc_top_n,
+            determinization_m=pimc_determinization_m,
+            rollout_policy=rollout_policy,
+            rollout_policy_self=pimc_rollout_policy_self or rollout_policy,
+            rollout_policy_opp=pimc_rollout_policy_opp or rollout_policy,
+            reward_mode=pimc_reward_mode,
+            max_rollout_steps=pimc_max_rollout_steps,
+            seed=pimc_seed if pimc_seed != 0 else None,
+            bc_model=model,
+            debug=False,
+            force_include_gin=pimc_force_include_gin,
+            knock_max_deadwood=pimc_knock_max_deadwood,
+            obs_key=eval_obs_key,
+            action_space=eval_action_space,
+            mcts_sims=openspiel_mcts_sims,
+            mcts_rollouts=openspiel_mcts_rollouts,
+            mcts_uct_c=openspiel_mcts_uct_c,
+            mcts_seed=openspiel_mcts_seed,
+            mcts_max_memory_mb=openspiel_mcts_max_memory_mb,
+            ismcts_sims=openspiel_ismcts_sims,
+            ismcts_rollouts=openspiel_ismcts_rollouts,
+            ismcts_uct_c=openspiel_ismcts_uct_c,
+            ismcts_seed=openspiel_ismcts_seed,
+            ismcts_max_world_samples=openspiel_ismcts_max_world_samples,
+            leaf_depth=pimc_leaf_depth,
+            leaf_value=pimc_leaf_value,
+            leaf_rollout_prob=pimc_leaf_rollout_prob,
+            branch_depth=pimc_branch_depth,
+            branch_top_n=pimc_branch_top_n,
+            belief_model=belief_model,
+            belief_resample_factor=pimc_belief_resample_factor,
+            belief_temperature=pimc_belief_temperature,
+        )
+        if str(opponent_name).lower() in ("self", "pimc"):
+            pimc_agent_opp = OpenSpielPIMCAgent(
+                model,
+                device=ppo_cfg.device,
+                game=env.game,
+                player_id=1,
+                top_n=pimc_top_n,
+                determinization_m=pimc_determinization_m,
+                rollout_policy=rollout_policy,
+                rollout_policy_self=pimc_rollout_policy_self or rollout_policy,
+                rollout_policy_opp=pimc_rollout_policy_opp or rollout_policy,
+                reward_mode=pimc_reward_mode,
+                max_rollout_steps=pimc_max_rollout_steps,
+                seed=(pimc_seed + 17) if pimc_seed != 0 else None,
+                bc_model=model,
+                debug=False,
+                force_include_gin=pimc_force_include_gin,
+                knock_max_deadwood=pimc_knock_max_deadwood,
+                obs_key=eval_obs_key,
+                action_space=eval_action_space,
+                mcts_sims=openspiel_mcts_sims,
+                mcts_rollouts=openspiel_mcts_rollouts,
+                mcts_uct_c=openspiel_mcts_uct_c,
+                mcts_seed=openspiel_mcts_seed,
+                mcts_max_memory_mb=openspiel_mcts_max_memory_mb,
+                ismcts_sims=openspiel_ismcts_sims,
+                ismcts_rollouts=openspiel_ismcts_rollouts,
+                ismcts_uct_c=openspiel_ismcts_uct_c,
+                ismcts_seed=openspiel_ismcts_seed,
+                ismcts_max_world_samples=openspiel_ismcts_max_world_samples,
+                leaf_depth=pimc_leaf_depth,
+                leaf_value=pimc_leaf_value,
+                leaf_rollout_prob=pimc_leaf_rollout_prob,
+                branch_depth=pimc_branch_depth,
+                branch_top_n=pimc_branch_top_n,
+                belief_model=belief_model,
+                belief_resample_factor=pimc_belief_resample_factor,
+                belief_temperature=pimc_belief_temperature,
+            )
+    if str(opponent_name).lower() == "mcts":
+        import pyspiel  # type: ignore
+        evaluator = pyspiel.RandomRolloutEvaluator(int(openspiel_mcts_rollouts), int(openspiel_mcts_seed))
+        mcts_bot = pyspiel.MCTSBot(
+            env.game,
+            evaluator,
+            float(openspiel_mcts_uct_c),
+            int(openspiel_mcts_sims),
+            int(openspiel_mcts_max_memory_mb),
+            False,
+            int(openspiel_mcts_seed),
+            False,
+            pyspiel.ChildSelectionPolicy.UCT,
+        )
+    if str(opponent_name).lower() == "ismcts":
+        import pyspiel  # type: ignore
+        evaluator = pyspiel.RandomRolloutEvaluator(int(openspiel_ismcts_rollouts), int(openspiel_ismcts_seed))
+        ismcts_bot = pyspiel.ISMCTSBot(
+            int(openspiel_ismcts_seed),
+            evaluator,
+            float(openspiel_ismcts_uct_c),
+            int(openspiel_ismcts_sims),
+            int(openspiel_ismcts_max_world_samples),
+            pyspiel.ISMCTSFinalPolicyType.NORMALIZED_VISIT_COUNT,
+            False,
+            False,
+        )
+    if pimc_save_q_values and not pimc_save_dataset:
+        raise ValueError("pimc_save_q_values requires pimc_save_dataset.")
+    if pimc_save_q_values and pimc_agent is None:
+        raise ValueError("pimc_save_q_values requires agent_type=pimc.")
+    if pimc_save_opp_hand and not pimc_save_dataset:
+        raise ValueError("pimc_save_opp_hand requires pimc_save_dataset.")
+    scores: List[float] = []
+    pimc_obs_buf: List[np.ndarray] = []
+    pimc_act_buf: List[int] = []
+    pimc_mask_buf: List[np.ndarray] = []
+    pimc_score_buf: List[float] = []
+    pimc_fixed_buf: List[float] = []
+    pimc_q_actions_buf: List[np.ndarray] = []
+    pimc_q_values_buf: List[np.ndarray] = []
+    pimc_q_counts_buf: List[int] = []
+    pimc_obs_644_buf: List[np.ndarray] = []
+    pimc_opp_hand_buf: List[np.ndarray] = []
+    pimc_shard_idx = 0
+    dataset_dir = pimc_dataset_dir
+    if pimc_save_dataset:
+        if not dataset_dir:
+            raise ValueError("pimc_dataset_dir required when pimc_save_dataset is enabled.")
+        os.makedirs(dataset_dir, exist_ok=True)
+        existing = [
+            name for name in os.listdir(dataset_dir)
+            if name.startswith("pimc_shard_") and name.endswith(".npz")
+        ]
+        if existing:
+            existing_ids = []
+            for name in existing:
+                stem = name[len("pimc_shard_"):-len(".npz")]
+                if stem.isdigit():
+                    existing_ids.append(int(stem))
+            if existing_ids:
+                pimc_shard_idx = max(existing_ids) + 1
+    p0_wins = 0
+    p1_wins = 0
+    ties = 0
+
+    for i in range(games):
+        env.reset(seed=ppo_cfg.seed + 1_000_000 + i)
+        ep_obs: List[np.ndarray] = []
+        ep_act: List[int] = []
+        ep_mask: List[np.ndarray] = []
+        ep_q_actions: List[np.ndarray] = []
+        ep_q_values: List[np.ndarray] = []
+        ep_q_counts: List[int] = []
+        ep_obs_644: List[np.ndarray] = []
+        ep_opp_hand: List[np.ndarray] = []
+        while not env.is_terminal():
+            if env.state.current_player() != 0:
+                legal = env.legal_actions()
+                if pimc_agent_opp is not None:
+                    action, _act_idx, _cand_idxs, _cand_vals = pimc_agent_opp.select_action(env, 1)
+                    env.step(action)
+                elif mcts_bot is not None:
+                    action = int(mcts_bot.step(env.state.clone()))
+                    env.step(action)
+                elif ismcts_bot is not None:
+                    action = int(ismcts_bot.step(env.state.clone()))
+                    env.step(action)
+                elif str(opponent_name).lower() in ("self", "pimc", "bc"):
+                    if eval_obs_key == "obs_644":
+                        obs_vec = np.array(env.state.observation_tensor(1), dtype=np.float32)
+                    else:
+                        obs_vec = build_model_obs(env, 1)
+                    obs_t = torch.tensor(obs_vec, dtype=torch.float32, device=ppo_cfg.device).unsqueeze(0)
+                    with torch.no_grad():
+                        logits, _ = model(obs_t.to(ppo_cfg.device))
+                    logits = logits.squeeze(0)
+                    if eval_action_space == "openspiel":
+                        mask = np.zeros(56, dtype=np.bool_)
+                        for a in legal:
+                            if 0 <= a <= 55:
+                                mask[a] = True
+                    else:
+                        mask = legal_mask_from_openspiel(legal)
+                    if not mask.any():
+                        env.step(random.choice(legal))
+                    else:
+                        mask_t = torch.tensor(mask, dtype=torch.bool, device=ppo_cfg.device)
+                        neg_inf = torch.finfo(logits.dtype).min
+                        masked_logits = torch.where(mask_t, logits, torch.tensor(neg_inf, device=ppo_cfg.device, dtype=logits.dtype))
+                        act_idx = int(torch.argmax(masked_logits).item())
+                        if eval_action_space == "openspiel":
+                            action = act_idx if act_idx in legal else random.choice(legal)
+                        else:
+                            action = model_action_to_openspiel_with_pass(act_idx, legal)
+                        env.step(action)
+                elif str(opponent_name).lower() in ("meld", "meld_hunter"):
+                    if env.state.current_player() == 0:
+                        opp_discards = env.discards_p1
+                        opp_pickups = env.pickups_p1
+                    else:
+                        opp_discards = env.discards_p0
+                        opp_pickups = env.pickups_p0
+                    action = meld_hunter_action_from_openspiel(
+                        env.state,
+                        env.state.current_player(),
+                        legal,
+                        opp_discards,
+                        opp_pickups,
+                        env.turn_count,
+                        env.draw_count,
+                    )
+                    env.step(action)
+                else:
+                    env.step(random.choice(legal))
+                continue
+            if pimc_agent is not None:
+                obs_vec = build_model_obs(env, 0)
+                legal = env.legal_actions()
+                mask = legal_mask_from_openspiel(legal)
+                obs_644 = None
+                if pimc_save_obs_644:
+                    obs_644 = np.array(env.state.observation_tensor(0), dtype=np.float32)
+                opp_hand_vec = None
+                if pimc_save_opp_hand:
+                    hands = env.state.hands()
+                    opp_ids = hands[1]
+                    opp_hand_vec = np.zeros(52, dtype=np.float32)
+                    for cid in opp_ids:
+                        if 0 <= int(cid) < 52:
+                            opp_hand_vec[int(cid)] = 1.0
+                action, act_idx, cand_idxs, cand_vals = pimc_agent.select_action(env, 0)
+                env.step(action)
+                if pimc_save_dataset:
+                    ep_obs.append(obs_vec)
+                    ep_act.append(int(act_idx))
+                    ep_mask.append(mask.astype(np.float32))
+                    if pimc_save_obs_644 and obs_644 is not None:
+                        ep_obs_644.append(obs_644)
+                    if pimc_save_opp_hand and opp_hand_vec is not None:
+                        ep_opp_hand.append(opp_hand_vec)
+                    if pimc_save_q_values:
+                        top_n = max(pimc_top_n, 1)
+                        count = min(len(cand_idxs), top_n)
+                        q_actions = np.full((top_n,), -1, dtype=np.int64)
+                        q_values = np.full((top_n,), 0.0, dtype=np.float32)
+                        for j in range(count):
+                            q_actions[j] = int(cand_idxs[j])
+                            q_values[j] = float(cand_vals[j])
+                        ep_q_actions.append(q_actions)
+                        ep_q_values.append(q_values)
+                        ep_q_counts.append(count)
+                continue
+
+            if eval_obs_key == "obs_644":
+                obs_vec = np.array(env.state.observation_tensor(0), dtype=np.float32)
+            else:
+                obs_vec = build_model_obs(env, 0)
+            obs_644 = None
+            if pimc_save_obs_644:
+                obs_644 = np.array(env.state.observation_tensor(0), dtype=np.float32)
+            if obs_vec.shape[0] != obs_dim:
+                raise ValueError(f"OpenSpiel adapter produced {obs_vec.shape[0]} != obs_dim {obs_dim}.")
+            obs_t = torch.tensor(obs_vec, dtype=torch.float32, device=ppo_cfg.device).unsqueeze(0)
+            with torch.no_grad():
+                logits, _ = model(obs_t.to(ppo_cfg.device))
+            logits = logits.squeeze(0)
+            legal = env.legal_actions()
+            if eval_action_space == "openspiel":
+                mask = np.zeros(56, dtype=np.bool_)
+                for a in legal:
+                    if 0 <= a <= 55:
+                        mask[a] = True
+            else:
+                mask = legal_mask_from_openspiel(legal)
+            if not mask.any():
+                env.step(random.choice(legal))
+                continue
+            mask_t = torch.tensor(mask, dtype=torch.bool, device=ppo_cfg.device)
+            neg_inf = torch.finfo(logits.dtype).min
+            masked_logits = torch.where(mask_t, logits, torch.tensor(neg_inf, device=ppo_cfg.device, dtype=logits.dtype))
+            act_idx = int(torch.argmax(masked_logits).item())
+            if eval_action_space == "openspiel":
+                action = act_idx if act_idx in legal else random.choice(legal)
+            else:
+                action = model_action_to_openspiel_with_pass(act_idx, legal)
+            if eval_debug:
+                print(f"[openspiel] act_idx={act_idx} action={action} legal={legal[:10]}...")
+            env.step(action)
+            if pimc_save_dataset:
+                ep_obs.append(obs_vec)
+                ep_act.append(int(act_idx))
+                ep_mask.append(mask.astype(np.float32))
+                if pimc_save_obs_644 and obs_644 is not None:
+                    ep_obs_644.append(obs_644)
+                if pimc_save_opp_hand:
+                    hands = env.state.hands()
+                    opp_ids = hands[1]
+                    opp_hand_vec = np.zeros(52, dtype=np.float32)
+                    for cid in opp_ids:
+                        if 0 <= int(cid) < 52:
+                            opp_hand_vec[int(cid)] = 1.0
+                    ep_opp_hand.append(opp_hand_vec)
+
+        returns = env.rewards()
+        score = float(returns[0])
+        scores.append(score)
+        if score > 0:
+            p0_wins += 1
+        elif score < 0:
+            p1_wins += 1
+        else:
+            ties += 1
+
+        if eval_debug:
+            print(f"[eval game] game={i + 1}/{games} score={score:.2f}")
+
+        if eval_interim_every > 0 and (i + 1) % eval_interim_every == 0:
+            total = i + 1
+            print(
+                f"[eval interim] opp={opponent_name} games={total} "
+                f"mean={float(np.mean(scores)):.2f} std={float(np.std(scores)):.2f} "
+                f"p0_win%={(p0_wins/total)*100:.1f} p1_win%={(p1_wins/total)*100:.1f} ties={ties}"
+            )
+
+        if pimc_save_dataset and ep_obs:
+            fixed_val = 0.0
+            if score > 0:
+                fixed_val = 1.0
+            elif score < 0:
+                fixed_val = -1.0
+            pimc_obs_buf.extend(ep_obs)
+            pimc_act_buf.extend(ep_act)
+            pimc_mask_buf.extend(ep_mask)
+            pimc_score_buf.extend([score] * len(ep_obs))
+            pimc_fixed_buf.extend([fixed_val] * len(ep_obs))
+            if pimc_save_obs_644:
+                pimc_obs_644_buf.extend(ep_obs_644)
+            if pimc_save_opp_hand:
+                pimc_opp_hand_buf.extend(ep_opp_hand)
+            if pimc_save_q_values:
+                pimc_q_actions_buf.extend(ep_q_actions)
+                pimc_q_values_buf.extend(ep_q_values)
+                pimc_q_counts_buf.extend(ep_q_counts)
+            if len(pimc_obs_buf) >= pimc_shard_size:
+                _save_pimc_shard(
+                    dataset_dir,
+                    pimc_shard_idx,
+                    pimc_obs_buf,
+                    pimc_act_buf,
+                    pimc_mask_buf,
+                    pimc_score_buf,
+                    pimc_fixed_buf,
+                    pimc_obs_644_buf if pimc_save_obs_644 else None,
+                    pimc_opp_hand_buf if pimc_save_opp_hand else None,
+                    pimc_q_actions_buf if pimc_save_q_values else None,
+                    pimc_q_values_buf if pimc_save_q_values else None,
+                    pimc_q_counts_buf if pimc_save_q_values else None,
+                )
+                print(f"[pimc] saved shard {pimc_shard_idx} ({len(pimc_obs_buf)} transitions)")
+                pimc_obs_buf = []
+                pimc_act_buf = []
+                pimc_mask_buf = []
+                pimc_score_buf = []
+                pimc_fixed_buf = []
+                pimc_q_actions_buf = []
+                pimc_q_values_buf = []
+                pimc_q_counts_buf = []
+                pimc_obs_644_buf = []
+                pimc_opp_hand_buf = []
+                pimc_shard_idx += 1
+
+    total = max(games, 1)
+    print(
+        f"[eval summary] opp={opponent_name} games={games} "
+        f"mean={float(np.mean(scores)):.2f} std={float(np.std(scores)):.2f} "
+        f"p0_win%={(p0_wins/total)*100:.1f} p1_win%={(p1_wins/total)*100:.1f} ties={ties}"
+    )
+    if pimc_save_dataset and pimc_obs_buf:
+        _save_pimc_shard(
+            dataset_dir,
+            pimc_shard_idx,
+            pimc_obs_buf,
+            pimc_act_buf,
+            pimc_mask_buf,
+            pimc_score_buf,
+            pimc_fixed_buf,
+            pimc_obs_644_buf if pimc_save_obs_644 else None,
+            pimc_opp_hand_buf if pimc_save_opp_hand else None,
+            pimc_q_actions_buf if pimc_save_q_values else None,
+            pimc_q_values_buf if pimc_save_q_values else None,
+            pimc_q_counts_buf if pimc_save_q_values else None,
         )
         print(f"[pimc] saved dataset shards to {dataset_dir}")
 
@@ -3058,6 +3625,8 @@ def main() -> None:
     parser.add_argument("--best_eval_games", type=int, default=1000, help="Games per opponent for best_eval checks.")
     parser.add_argument("--model_hidden", type=int, default=256, help="Hidden size for policy/value MLP.")
     parser.add_argument("--model_layers", type=int, default=2, help="Number of hidden layers for policy/value MLP.")
+    parser.add_argument("--value_head_layers", type=int, default=1, help="Number of layers in value head MLP.")
+    parser.add_argument("--value_head_hidden", type=int, default=0, help="Hidden size for value head (0 = model_hidden).")
     parser.add_argument("--lr", type=float, default=1e-4, help="PPO learning rate.")
     parser.add_argument("--ent_coef", type=float, default=0.0, help="PPO entropy coefficient.")
     parser.add_argument("--bc_pipeline", action="store_true", help="Run BC dataset -> pretrain -> PPO fine-tune pipeline.")
@@ -3144,14 +3713,49 @@ def main() -> None:
     parser.add_argument("--eval_debug", action="store_true", help="Print per-step eval actions.")
     parser.add_argument("--eval_interim_every", type=int, default=25, help="Print eval interim summary every N games.")
     parser.add_argument("--agent_type", type=str, default="ppo", choices=["ppo", "pimc"], help="Agent type for eval/play.")
+    parser.add_argument("--env_backend", type=str, default="ginengine", choices=["ginengine", "openspiel"], help="Eval backend.")
+    parser.add_argument("--eval_obs_key", type=str, default="obs", help="Observation key for OpenSpiel eval (obs or obs_644).")
+    parser.add_argument("--eval_action_space", type=str, default="ours", choices=["ours", "openspiel"], help="Action space for OpenSpiel eval.")
+    parser.add_argument("--compile_model", type=int, default=0, help="Use torch.compile for eval models.")
+    parser.add_argument("--openspiel_mcts_sims", type=int, default=64, help="OpenSpiel MCTS simulations.")
+    parser.add_argument("--openspiel_mcts_rollouts", type=int, default=8, help="OpenSpiel MCTS rollouts per leaf.")
+    parser.add_argument("--openspiel_mcts_uct_c", type=float, default=1.4, help="OpenSpiel MCTS UCT constant.")
+    parser.add_argument("--openspiel_mcts_seed", type=int, default=0, help="OpenSpiel MCTS seed.")
+    parser.add_argument("--openspiel_mcts_max_memory_mb", type=int, default=2048, help="OpenSpiel MCTS max memory.")
+    parser.add_argument("--openspiel_ismcts_sims", type=int, default=64, help="OpenSpiel ISMCTS simulations.")
+    parser.add_argument("--openspiel_ismcts_rollouts", type=int, default=8, help="OpenSpiel ISMCTS rollouts per leaf.")
+    parser.add_argument("--openspiel_ismcts_uct_c", type=float, default=1.4, help="OpenSpiel ISMCTS UCT constant.")
+    parser.add_argument("--openspiel_ismcts_seed", type=int, default=0, help="OpenSpiel ISMCTS seed.")
+    parser.add_argument("--openspiel_ismcts_max_world_samples", type=int, default=-1, help="OpenSpiel ISMCTS max world samples.")
     parser.add_argument("--pimc_top_n", type=int, default=8, help="PIMC top-N candidate actions.")
     parser.add_argument("--pimc_determinization_m", type=int, default=16, help="PIMC determinizations per action.")
+    parser.add_argument("--pimc_belief_checkpoint", type=str, default="", help="Belief checkpoint for weighted determinizations.")
+    parser.add_argument("--pimc_belief_model_hidden", type=int, default=512, help="Belief model hidden size.")
+    parser.add_argument("--pimc_belief_model_layers", type=int, default=3, help="Belief model trunk layers.")
+    parser.add_argument("--pimc_belief_head_hidden", type=int, default=256, help="Belief head hidden size.")
+    parser.add_argument("--pimc_belief_head_layers", type=int, default=2, help="Belief head layers.")
+    parser.add_argument("--pimc_belief_resample_factor", type=int, default=1, help="Belief resample oversampling factor.")
+    parser.add_argument("--pimc_belief_temperature", type=float, default=1.0, help="Belief weight temperature.")
     parser.add_argument(
         "--pimc_rollout_policy",
         type=str,
         default="meld_hunter",
-        choices=["meld_hunter", "bc", "ppo"],
+        choices=["meld_hunter", "bc", "ppo", "random"],
         help="Rollout policy used during PIMC simulations.",
+    )
+    parser.add_argument(
+        "--pimc_rollout_policy_self",
+        type=str,
+        default="",
+        choices=["", "meld_hunter", "bc", "ppo", "random"],
+        help="Rollout policy for the acting player (defaults to pimc_rollout_policy).",
+    )
+    parser.add_argument(
+        "--pimc_rollout_policy_opp",
+        type=str,
+        default="",
+        choices=["", "meld_hunter", "bc", "ppo", "random"],
+        help="Rollout policy for the opponent (defaults to pimc_rollout_policy).",
     )
     parser.add_argument("--pimc_force_include_meld_hunter_action", type=int, default=1, help="Force MH action in PIMC candidates.")
     parser.add_argument("--pimc_include_random_action", type=int, default=0, help="Include random legal action in PIMC candidates.")
@@ -3166,11 +3770,19 @@ def main() -> None:
         help="PIMC rollout reward mode.",
     )
     parser.add_argument("--pimc_max_rollout_steps", type=int, default=200, help="Max steps per PIMC rollout.")
+    parser.add_argument("--pimc_leaf_depth", type=int, default=0, help="Plies to simulate before leaf eval.")
+    parser.add_argument("--pimc_leaf_value", type=str, default="value", choices=["value", "rollout"], help="Leaf evaluation mode.")
+    parser.add_argument("--pimc_leaf_rollout_prob", type=float, default=0.0, help="Prob of full rollout at leaf.")
+    parser.add_argument("--pimc_branch_depth", type=int, default=0, help="Branching depth (plies) before leaf eval.")
+    parser.add_argument("--pimc_branch_top_n", type=int, default=2, help="Actions per node for branching plies.")
     parser.add_argument("--pimc_seed", type=int, default=0, help="Random seed for PIMC determinizations (0 = random).")
     parser.add_argument("--pimc_parallel_dets", type=int, default=0, help="PIMC parallel determinizations (not yet used).")
     parser.add_argument("--pimc_save_dataset", type=int, default=0, help="Save PIMC-selected actions to dataset shards.")
     parser.add_argument("--pimc_dataset_dir", type=str, default="", help="Output directory for PIMC dataset shards.")
     parser.add_argument("--pimc_shard_size", type=int, default=100000, help="PIMC dataset shard size.")
+    parser.add_argument("--pimc_save_q_values", type=int, default=0, help="Save PIMC candidate Q-values in shards.")
+    parser.add_argument("--pimc_save_obs_644", type=int, default=0, help="Save OpenSpiel obs_644 in PIMC shards.")
+    parser.add_argument("--pimc_save_opp_hand", type=int, default=0, help="Save opponent hand (private) in PIMC shards.")
     parser.add_argument("--phi_baseline_games", type=int, default=0, help="Run phi baselines for dumb/heur P0.")
     parser.add_argument(
         "--checkpoint",
@@ -3201,6 +3813,8 @@ def main() -> None:
         device=args.device,
         model_hidden=int(args.model_hidden),
         model_layers=int(args.model_layers),
+        value_head_layers=int(args.value_head_layers),
+        value_head_hidden=(int(args.value_head_hidden) if int(args.value_head_hidden) > 0 else int(args.model_hidden)),
         lr=float(args.lr),
         ent_coef=float(args.ent_coef),
         clip_eps=float(args.clip_eps),
@@ -3219,33 +3833,86 @@ def main() -> None:
         pimc_dataset_dir = str(args.pimc_dataset_dir) if args.pimc_dataset_dir else ""
         if int(args.pimc_save_dataset) > 0 and not pimc_dataset_dir:
             pimc_dataset_dir = os.path.join(args.out_dir, args.experiment_name, "pimc_dataset")
-        run_eval(
-            grpc_target=args.grpc_target,
-            games=args.eval_games,
-            ppo_cfg=ppo_cfg,
-            reward_cfg=reward_cfg,
-            checkpoint_path=ckpt,
-            opponent_name=args.eval_opponent,
-            include_private=args.include_private,
-            self_play_pool_dir=str(args.eval_self_play_pool) if args.eval_self_play_pool else None,
-            eval_debug=args.eval_debug,
-            agent_type=str(args.agent_type),
-            pimc_top_n=int(args.pimc_top_n),
-            pimc_determinization_m=int(args.pimc_determinization_m),
-            pimc_rollout_policy=str(args.pimc_rollout_policy),
-            pimc_force_include_meld_hunter_action=bool(args.pimc_force_include_meld_hunter_action),
-            pimc_include_random_action=bool(args.pimc_include_random_action),
-            pimc_reward_mode=str(args.pimc_reward_mode),
-            pimc_max_rollout_steps=int(args.pimc_max_rollout_steps),
-            pimc_seed=int(args.pimc_seed),
-            pimc_force_include_knock=bool(args.pimc_force_include_knock),
-            pimc_force_include_gin=bool(args.pimc_force_include_gin),
-            pimc_knock_max_deadwood=int(args.pimc_knock_max_deadwood),
-            pimc_save_dataset=bool(args.pimc_save_dataset),
-            pimc_dataset_dir=pimc_dataset_dir,
-            pimc_shard_size=int(args.pimc_shard_size),
-            eval_interim_every=int(args.eval_interim_every),
-        )
+        if str(args.env_backend) == "openspiel":
+            run_eval_openspiel(
+                games=args.eval_games,
+                ppo_cfg=ppo_cfg,
+                checkpoint_path=ckpt,
+                opponent_name=args.eval_opponent,
+                agent_type=str(args.agent_type),
+                pimc_top_n=int(args.pimc_top_n),
+                pimc_determinization_m=int(args.pimc_determinization_m),
+                pimc_rollout_policy=str(args.pimc_rollout_policy),
+                pimc_rollout_policy_self=str(args.pimc_rollout_policy_self),
+                pimc_rollout_policy_opp=str(args.pimc_rollout_policy_opp),
+                pimc_reward_mode=str(args.pimc_reward_mode),
+                pimc_max_rollout_steps=int(args.pimc_max_rollout_steps),
+                pimc_seed=int(args.pimc_seed),
+                pimc_force_include_gin=bool(args.pimc_force_include_gin),
+                pimc_knock_max_deadwood=int(args.pimc_knock_max_deadwood),
+                pimc_leaf_depth=int(args.pimc_leaf_depth),
+                pimc_leaf_value=str(args.pimc_leaf_value),
+                pimc_leaf_rollout_prob=float(args.pimc_leaf_rollout_prob),
+                pimc_branch_depth=int(args.pimc_branch_depth),
+                pimc_branch_top_n=int(args.pimc_branch_top_n),
+                pimc_belief_checkpoint=str(args.pimc_belief_checkpoint) or None,
+                pimc_belief_model_hidden=int(args.pimc_belief_model_hidden),
+                pimc_belief_model_layers=int(args.pimc_belief_model_layers),
+                pimc_belief_head_hidden=int(args.pimc_belief_head_hidden),
+                pimc_belief_head_layers=int(args.pimc_belief_head_layers),
+                pimc_belief_resample_factor=int(args.pimc_belief_resample_factor),
+                pimc_belief_temperature=float(args.pimc_belief_temperature),
+                eval_interim_every=int(args.eval_interim_every),
+                pimc_save_dataset=bool(args.pimc_save_dataset),
+                pimc_dataset_dir=pimc_dataset_dir,
+                pimc_shard_size=int(args.pimc_shard_size),
+                pimc_save_q_values=bool(args.pimc_save_q_values),
+                pimc_save_obs_644=bool(args.pimc_save_obs_644),
+                pimc_save_opp_hand=bool(args.pimc_save_opp_hand),
+                eval_obs_key=str(args.eval_obs_key),
+                eval_action_space=str(args.eval_action_space),
+                openspiel_mcts_sims=int(args.openspiel_mcts_sims),
+                openspiel_mcts_rollouts=int(args.openspiel_mcts_rollouts),
+                openspiel_mcts_uct_c=float(args.openspiel_mcts_uct_c),
+                openspiel_mcts_seed=int(args.openspiel_mcts_seed),
+                openspiel_mcts_max_memory_mb=int(args.openspiel_mcts_max_memory_mb),
+                openspiel_ismcts_sims=int(args.openspiel_ismcts_sims),
+                openspiel_ismcts_rollouts=int(args.openspiel_ismcts_rollouts),
+                openspiel_ismcts_uct_c=float(args.openspiel_ismcts_uct_c),
+                openspiel_ismcts_seed=int(args.openspiel_ismcts_seed),
+                openspiel_ismcts_max_world_samples=int(args.openspiel_ismcts_max_world_samples),
+                compile_model=bool(args.compile_model),
+                eval_debug=args.eval_debug,
+            )
+        else:
+            run_eval(
+                grpc_target=args.grpc_target,
+                games=args.eval_games,
+                ppo_cfg=ppo_cfg,
+                reward_cfg=reward_cfg,
+                checkpoint_path=ckpt,
+                opponent_name=args.eval_opponent,
+                include_private=args.include_private,
+                self_play_pool_dir=str(args.eval_self_play_pool) if args.eval_self_play_pool else None,
+                eval_debug=args.eval_debug,
+                agent_type=str(args.agent_type),
+                pimc_top_n=int(args.pimc_top_n),
+                pimc_determinization_m=int(args.pimc_determinization_m),
+                pimc_rollout_policy=str(args.pimc_rollout_policy),
+                pimc_force_include_meld_hunter_action=bool(args.pimc_force_include_meld_hunter_action),
+                pimc_include_random_action=bool(args.pimc_include_random_action),
+                pimc_reward_mode=str(args.pimc_reward_mode),
+                pimc_max_rollout_steps=int(args.pimc_max_rollout_steps),
+                pimc_seed=int(args.pimc_seed),
+                pimc_force_include_knock=bool(args.pimc_force_include_knock),
+                pimc_force_include_gin=bool(args.pimc_force_include_gin),
+                pimc_knock_max_deadwood=int(args.pimc_knock_max_deadwood),
+                pimc_save_dataset=bool(args.pimc_save_dataset),
+                pimc_dataset_dir=pimc_dataset_dir,
+                pimc_shard_size=int(args.pimc_shard_size),
+                eval_interim_every=int(args.eval_interim_every),
+                compile_model=bool(args.compile_model),
+            )
         if int(args.phi_baseline_games) > 0:
             run_phi_baseline(
                 grpc_target=args.grpc_target,
@@ -3287,6 +3954,8 @@ def main() -> None:
             n_actions=N_ACTIONS,
             hidden=ppo_cfg.model_hidden,
             layers=ppo_cfg.model_layers,
+            value_head_layers=ppo_cfg.value_head_layers,
+            value_head_hidden=ppo_cfg.value_head_hidden,
         ).to(ppo_cfg.device)
         if args.bc_value_pretrain_only:
             if not args.init_checkpoint:
