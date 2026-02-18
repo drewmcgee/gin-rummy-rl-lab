@@ -240,6 +240,8 @@ class PIMCAgent:
         obs: pb.Observation,
         legal: List[pb.Action],
     ) -> pb.Action:
+        if self.rollout_policy == "random":
+            return self.rng.choice(legal)
         if self.rollout_policy == "meld_hunter":
             return self.meld_hunter(obs, legal)
 
